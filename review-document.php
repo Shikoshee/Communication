@@ -3,6 +3,10 @@
 require_once "includes/config.php";
 require_once "includes/auth.php";
 require_once __DIR__ . "/includes/ApprovalRouter.php";
+require_once __DIR__ . "/includes/ApprovalChain.php";
+require_once __DIR__ . "/includes/DocumentAccess.php";
+require_once __DIR__ . "/includes/document-history-panel.php";
+require_once __DIR__ . "/includes/approval-tracker.php";
 
 Auth::protect();
 
@@ -45,10 +49,47 @@ if (!$document) {
 |--------------------------------------------------------------------------
 */
 
-if (!ApprovalRouter::canUserApproveDocument($user["id"], $id)) {
-    die("You do not have permission to approve this document");
+/*
+ * The current approver (or an admin) can sign and decide. Anyone else who
+ * may see the document (uploader, earlier approvers, people it is shared
+ * with...) gets a read-only view with the approval progress and history.
+ */
+$canDecide = ApprovalRouter::canUserApproveDocument($user["id"], $id);
+
+if (!$canDecide && !DocumentAccess::canView($user, $document)) {
+    http_response_code(403);
+    die("You do not have access to this document.");
 }
 
+
+/*
+|--------------------------------------------------------------------------
+| Approval chain
+|--------------------------------------------------------------------------
+*/
+
+$approvalSteps = ApprovalChain::getSteps($id);
+$currentStep = null;
+
+foreach ($approvalSteps as $step) {
+    if ($step["status"] === ApprovalChain::STEP_PENDING) {
+        $currentStep = $step;
+        break;
+    }
+}
+
+$totalSteps = count($approvalSteps);
+
+$statusLabel = DocumentStatus::label(
+    $document["status"] ?? "",
+    $currentStep ? (int)$currentStep["step_order"] : null,
+    $currentStep ? $totalSteps : null
+);
+
+$actingOnBehalf = (
+    $currentStep &&
+    (int)$currentStep["approver_id"] !== (int)$user["id"]
+);
 
 /*
 |--------------------------------------------------------------------------
@@ -93,15 +134,16 @@ $editorUrl = $editorBaseUrl . '/document-editor.php?id=' . (int)$document['id'];
 
 $signedCopyUrl = "";
 
+$signedCopyFormat = "";
+
 if (!empty($document["reviewed_file"])) {
 
-    $signedCopyUrl =
-        rtrim(APP_URL, "/") .
-        "/" .
-        ltrim(
-            $document["reviewed_file"],
-            "/"
-        );
+    $signedCopyFormat = strtolower(pathinfo((string)$document["reviewed_file"], PATHINFO_EXTENSION));
+
+    // A signed PDF opens in the browser; a signed Word/Excel/PowerPoint
+    // file keeps its format and opens in ONLYOFFICE.
+    // Opens read-only in ONLYOFFICE (Word, Excel, PowerPoint and PDF alike).
+    $signedCopyUrl = DocumentAccess::viewUrl($document["reviewed_file"]);
 }
 
 
@@ -1098,12 +1140,42 @@ include "includes/navbar.php";
     </h1>
 
     <p>
-        Review, sign and approve submitted documents.
-    </p>
+    Review the document,
+    generate the signed copy,
+    and complete the approval workflow.
+</p>
 
 </div>
 
+<div class="workflow-stepper">
 
+    <div class="workflow-step active">
+        <span>1</span>
+        <label>Open</label>
+    </div>
+
+    <div class="workflow-line"></div>
+
+    <div class="workflow-step active">
+        <span>2</span>
+        <label>Sign</label>
+    </div>
+
+    <div class="workflow-line"></div>
+
+    <div class="workflow-step <?= !empty($document["reviewed_file"]) ? 'active' : '' ?>">
+        <span>3</span>
+        <label>Signed</label>
+    </div>
+
+    <div class="workflow-line"></div>
+
+    <div class="workflow-step <?= !empty($document["reviewed_file"]) ? 'active' : '' ?>">
+        <span>4</span>
+        <label>Approve</label>
+    </div>
+
+</div>
 <!-- ================================================================
      DOCUMENT CARD
      ================================================================ -->
@@ -1169,11 +1241,7 @@ include "includes/navbar.php";
                         $document["status"]
                     ) ?>"
                 >
-                    <?= ucfirst(
-                        htmlspecialchars(
-                            $document["status"]
-                        )
-                    ) ?>
+                    <?= htmlspecialchars($statusLabel) ?>
                 </span>
 
             </div>
@@ -1211,14 +1279,14 @@ include "includes/navbar.php";
                 <div>
 
                     <strong>
-                        ONLYOFFICE Document Editor
+                        ONLYOFFICE File Editor
                     </strong>
 
                     <p>
                         Open the document in the browser to review,
                         edit and add your signature. The signature is
                         inserted directly into the document before the
-                        signed PDF is generated.
+                        signed copy is generated.
                     </p>
 
                 </div>
@@ -1237,7 +1305,7 @@ include "includes/navbar.php";
 
                 <i class="fa fa-pen-to-square"></i>
 
-                Open Document for Signing
+                <?= $canDecide ? "Open File for Signing" : "View Document" ?>
 
                 <i class="fa fa-arrow-right"></i>
 
@@ -1246,100 +1314,37 @@ include "includes/navbar.php";
         </div>
 
 
-        <div class="editor-instructions">
+       <div class="review-workflow-card">
 
-            <div class="instruction-item">
+    <h4>
+        Workflow
+    </h4>
 
-                <span class="instruction-number">
-                    1
-                </span>
+    <ul>
 
-                <div>
+        <li>
+            Open the document in ONLYOFFICE.
+        </li>
 
-                    <strong>
-                        Open the document
-                    </strong>
+        <li>
+            Add your signature using the Signature plugin.
+        </li>
 
-                    <p>
-                        Open the document in ONLYOFFICE using the
-                        button above.
-                    </p>
+        <li>
+            Generate the signed copy (it keeps the document's format).
+        </li>
 
-                </div>
+        <li>
+            Return here and complete approval.
+        </li>
 
-            </div>
+    </ul>
 
+</div>
 
-            <div class="instruction-item">
-
-                <span class="instruction-number">
-                    2
-                </span>
-
-                <div>
-
-                    <strong>
-                        Add your signature
-                    </strong>
-
-                    <p>
-                        Use the Document Signature plugin inside
-                        ONLYOFFICE to draw or type your signature and
-                        insert it directly into the document.
-                    </p>
-
-                </div>
-
-            </div>
+          
 
 
-            <div class="instruction-item">
-
-                <span class="instruction-number">
-                    3
-                </span>
-
-                <div>
-
-                    <strong>
-                        Generate the signed copy
-                    </strong>
-
-                    <p>
-                        Click <strong>Generate Signed Copy</strong>
-                        in the Document Signature plugin.
-                    </p>
-
-                </div>
-
-            </div>
-
-
-            <div class="instruction-item">
-
-                <span class="instruction-number">
-                    4
-                </span>
-
-                <div>
-
-                    <strong>
-                        Return here and approve
-                    </strong>
-
-                    <p>
-                        Once the signed PDF has been generated,
-                        return to this page to view it and complete
-                        the approval decision.
-                    </p>
-
-                </div>
-
-            </div>
-
-        </div>
-
-    </div>
 
 
     <!-- ============================================================
@@ -1363,7 +1368,7 @@ include "includes/navbar.php";
 
                 <p>
 
-                    A signed PDF has already been generated for this
+                    A signed copy has already been generated for this
                     document. You can review it before approving.
 
                 </p>
@@ -1386,11 +1391,12 @@ include "includes/navbar.php";
 
                     <i class="fa fa-file-pdf"></i>
 
-                    View Signed PDF
+                    View Signed Copy
 
                 </a>
 
 
+                <?php if ($canDecide): ?>
                 <button
                     type="button"
                     id="removeSignedCopy"
@@ -1402,6 +1408,7 @@ include "includes/navbar.php";
                     Remove &amp; Re-sign
 
                 </button>
+                <?php endif; ?>
 
             </div>
 
@@ -1426,7 +1433,7 @@ include "includes/navbar.php";
 
                     Open the document in ONLYOFFICE, add your signature,
                     and use the Document Signature plugin to generate
-                    the signed PDF.
+                    the signed copy.
 
                 </p>
 
@@ -1441,8 +1448,135 @@ include "includes/navbar.php";
 
 
 <!-- ================================================================
-     APPROVAL DECISION
+     APPROVAL CHAIN
      ================================================================ -->
+
+<?php if ($totalSteps > 0): ?>
+
+<div class="action-card approval-chain-card">
+
+    <h3>
+        <i class="fa fa-route"></i>
+        Approval chain
+        <small>
+            <?= $currentStep
+                ? ((int)$currentStep["is_final"]
+                    ? "Final stage"
+                    : "Stage " . (int)$currentStep["step_order"] . " of " . $totalSteps)
+                : htmlspecialchars($statusLabel) ?>
+        </small>
+    </h3>
+
+    <?php if ($actingOnBehalf): ?>
+        <p class="chain-note">
+            <i class="fa fa-user-shield"></i>
+            This stage is assigned to
+            <strong><?= htmlspecialchars($currentStep["approver_name"]) ?></strong>.
+            As an administrator you can act on their behalf; your name will be recorded.
+        </p>
+    <?php endif; ?>
+
+    <?php renderApprovalTracker($document, [
+        "steps" => $approvalSteps,
+        "viewer_id" => (int)$user["id"],
+        "details" => false
+    ]); ?>
+
+    <ol class="chain-timeline">
+        <?php foreach ($approvalSteps as $step): ?>
+            <?php
+            $stepStatus = $step["status"];
+            $stepIcon = [
+                "approved" => "fa-check",
+                "rejected" => "fa-xmark",
+                "pending" => "fa-hourglass-half",
+                "skipped" => "fa-minus",
+                "waiting" => "fa-clock"
+            ][$stepStatus] ?? "fa-clock";
+            $stepText = [
+                "approved" => "Approved",
+                "rejected" => "Rejected",
+                "pending" => "Waiting for decision",
+                "skipped" => "Not reached",
+                "waiting" => "Waiting for earlier stages"
+            ][$stepStatus] ?? ucfirst($stepStatus);
+            ?>
+            <li class="chain-step <?= htmlspecialchars($stepStatus) ?>">
+                <span class="chain-icon"><i class="fa <?= $stepIcon ?>"></i></span>
+                <div class="chain-body">
+                    <div class="chain-title">
+                        <strong>
+                            <?= $step["is_final"]
+                                ? ($totalSteps === 1 ? "Approver" : "Final approver")
+                                : "Stage " . (int)$step["step_order"] ?>
+                        </strong>
+                        &middot;
+                        <?= htmlspecialchars($step["approver_name"]) ?>
+                        <?php if (!empty($step["approver_department"])): ?>
+                            <small>(<?= htmlspecialchars($step["approver_department"]) ?>)</small>
+                        <?php endif; ?>
+                    </div>
+                    <div class="chain-meta">
+                        <?= htmlspecialchars($stepText) ?>
+                        <?php if (!empty($step["acted_at"])): ?>
+                            &middot; <?= date("d M Y H:i", strtotime($step["acted_at"])) ?>
+                        <?php endif; ?>
+                        <?php if (!empty($step["acted_by"]) && (int)$step["acted_by"] !== (int)$step["approver_id"]): ?>
+                            &middot; by <?= htmlspecialchars(trim((string)$step["acted_by_name"])) ?> (on behalf)
+                        <?php endif; ?>
+                        <?php if (!empty($step["signed_file"])): ?>
+                            &middot;
+                            <a href="<?= htmlspecialchars(DocumentAccess::viewUrl($step["signed_file"])) ?>" target="_blank" rel="noopener noreferrer">signed copy</a>
+                        <?php endif; ?>
+                    </div>
+                    <?php if (!empty($step["comment"])): ?>
+                        <div class="chain-comment"><?= nl2br(htmlspecialchars($step["comment"])) ?></div>
+                    <?php endif; ?>
+                </div>
+            </li>
+        <?php endforeach; ?>
+    </ol>
+
+</div>
+
+<style>
+.approval-chain-card h3 small{font-weight:500;color:#2563eb;margin-left:8px;font-size:13px}
+.chain-note{background:#fff7ed;border:1px solid #fed7aa;color:#9a3412;padding:10px 12px;border-radius:8px}
+.chain-timeline{list-style:none;margin:14px 0 0;padding:0}
+.chain-step{display:flex;gap:12px;padding:10px 0;border-bottom:1px dashed #e2e8f0}
+.chain-step:last-child{border-bottom:0}
+.chain-icon{flex:0 0 32px;height:32px;border-radius:50%;display:flex;align-items:center;justify-content:center;background:#e2e8f0;color:#475569}
+.chain-step.approved .chain-icon{background:#dcfce7;color:#15803d}
+.chain-step.rejected .chain-icon{background:#fee2e2;color:#b91c1c}
+.chain-step.pending .chain-icon{background:#dbeafe;color:#1d4ed8}
+.chain-step.skipped{opacity:.6}
+.chain-meta{color:#64748b;font-size:13px;margin-top:2px}
+.chain-comment{margin-top:6px;padding:8px 10px;background:#f8fafc;border-left:3px solid #cbd5e1;border-radius:4px;font-size:13px;color:#334155}
+</style>
+
+<?php endif; ?>
+
+
+<!-- ================================================================
+     APPROVAL DECISION (current approver / admin only)
+     ================================================================ -->
+
+<?php if (!$canDecide): ?>
+
+<div class="action-card">
+    <h3>Approval Decision</h3>
+    <p>
+        <?php if ($currentStep): ?>
+            This document is waiting for
+            <strong><?= htmlspecialchars($currentStep["approver_name"]) ?></strong>.
+            You can follow its progress here.
+        <?php else: ?>
+            There is no decision for you to make on this document.
+        <?php endif; ?>
+    </p>
+</div>
+
+<?php else: ?>
 
 <div class="action-card">
 
@@ -1454,7 +1588,7 @@ include "includes/navbar.php";
    <?php if (!empty($document["reviewed_file"])): ?>
 
     <p>
-        Review the generated signed PDF before making the final
+        Review the signed copy before making the final
         approval decision.
     </p>
 
@@ -1466,7 +1600,11 @@ include "includes/navbar.php";
             class="approve-btn"
         >
             <i class="fa fa-check"></i>
-            Approve Document
+            <?php if (!$currentStep || $currentStep["is_final"]): ?>
+                <?= $totalSteps > 1 ? "Give Final Approval" : "Approve Document" ?>
+            <?php else: ?>
+                Approve &amp; Send to <?= htmlspecialchars($approvalSteps[(int)$currentStep["step_order"]]["approver_name"] ?? "Next Stage") ?>
+            <?php endif; ?>
         </button>
 
         <button
@@ -1483,7 +1621,7 @@ include "includes/navbar.php";
 <?php else: ?>
 
     <p>
-        The document must be signed and a signed PDF generated
+        The document must be signed and a signed copy generated
         before it can be approved.
     </p>
 
@@ -1512,6 +1650,23 @@ include "includes/navbar.php";
 
 <?php endif; ?>
 
+</div>
+
+
+<?php endif; ?>
+
+
+<!-- ================================================================
+     DOCUMENT HISTORY
+     ================================================================ -->
+
+<div class="action-card">
+    <h3>
+        <i class="fa fa-clock-rotate-left"></i>
+        Recent history
+        <a href="document-history.php?id=<?= (int)$document["id"] ?>" style="float:right;font-size:13px;font-weight:normal">Full history &rarr;</a>
+    </h3>
+    <?php renderDocumentHistory((int)$document["id"], true); ?>
 </div>
 
 
@@ -1822,3 +1977,5 @@ document.addEventListener(
 );
 
 </script>
+
+<?php include "includes/footer.php"; ?>

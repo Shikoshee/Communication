@@ -4,6 +4,11 @@
 require_once __DIR__ . '/includes/config.php';
 require_once __DIR__ . '/includes/auth.php';
 require_once __DIR__ . '/includes/ApprovalRouter.php';
+require_once __DIR__ . '/includes/ApprovalChain.php';
+require_once __DIR__ . '/includes/DocumentAccess.php';
+require_once __DIR__ . '/includes/DocumentHistory.php';
+
+DocumentHistory::ensureSchema();
 
 Auth::protect();
 
@@ -120,7 +125,73 @@ if ($isDraftMode) {
         exit('Document not found.');
     }
 
-    $fileName = trim((string) ($document['file_name'] ?? ''));
+    /*
+    |--------------------------------------------------------------------------
+    | Who may open this document, and who may change it
+    |--------------------------------------------------------------------------
+    |
+    | Open:  see DocumentAccess::canView() (admins, uploader, last reviewer,
+    |        shared users, department managers, approvers in its chain).
+    | Edit:  approved documents are locked for everyone. While a document is
+    |        in an approval chain only the current stage's approver (or an
+    |        admin) may edit/sign it. Otherwise the uploader, admins,
+    |        approvers and users with the Edit permission may edit.
+    |
+    */
+
+    $viewerRole = strtolower(trim((string) ($user['role'] ?? '')));
+    $viewerIsAdmin = securityIsAdminRole($viewerRole);
+    $viewerIsUploader = (int) ($document['uploaded_by'] ?? 0) === $userId;
+    $viewerCanApprove = ApprovalRouter::canUserApproveDocument($userId, $id);
+
+    // Same rules as downloading the file (includes/DocumentAccess.php).
+    $viewerCanOpen = DocumentAccess::canView($user, $document);
+
+    if (!$viewerCanOpen) {
+        http_response_code(403);
+        exit('You do not have access to this document.');
+    }
+
+    $documentStatus = DocumentStatus::normalize($document['status'] ?? '');
+    $inActiveChain = DocumentStatus::isPending($documentStatus) && ApprovalChain::hasChain($id);
+
+    if ($documentStatus === DocumentStatus::APPROVED) {
+        $editorCanEdit = false;
+    } elseif ($inActiveChain) {
+        $editorCanEdit = $viewerCanApprove;
+    } else {
+        $editorCanEdit = (
+            $viewerIsAdmin ||
+            $viewerIsUploader ||
+            $viewerCanApprove ||
+            Permission::canEditDocument($document)
+        );
+    }
+
+    /*
+     * The editor opens the editable working copy (source_file) when there
+     * is one, so every approver in the chain can keep editing and signing
+     * the document with all earlier signatures already in it.
+     */
+    $workingFile = str_replace('\\', '/', trim((string) ($document['source_file'] ?? '')));
+    $workingAbsolute = $workingFile !== '' ? DocumentHistory::absolutePath($workingFile) : '';
+
+    if ($workingAbsolute !== '' && is_file($workingAbsolute)) {
+        $fileName = basename($workingFile);
+    } else {
+        $fileName = trim((string) ($document['file_name'] ?? ''));
+    }
+
+    DocumentHistory::log(
+        $id,
+        $userId,
+        'editor_opened',
+        $editorCanEdit ? 'Opened for editing' : 'Opened read-only'
+    );
+}
+
+if (!isset($editorCanEdit)) {
+    $editorCanEdit = true; // Draft mode: the uploader's own temporary file.
 }
 
 if ($fileName === '') {
@@ -137,31 +208,14 @@ if ($fileName === '') {
 $fileType = strtolower(pathinfo($fileName, PATHINFO_EXTENSION));
 
 $wordExtensions = [
-    'doc',
-    'docx',
-    'docm',
-    'dot',
-    'dotx',
-    'odt',
-    'rtf',
-    'txt'
+    'doc','docx','docm','dot','dotx','dotm','odt','ott','rtf','txt'
 ];
-
 $spreadsheetExtensions = [
-    'xls',
-    'xlsx',
-    'xlsm',
-    'ods',
-    'csv'
+    'xls','xlsx','xlsm','xlsb','xlt','xltx','xltm','ods','ots','csv','tsv'
 ];
-
 $presentationExtensions = [
-    'ppt',
-    'pptx',
-    'pptm',
-    'odp'
+    'ppt','pptx','pptm','pps','ppsx','ppsm','pot','potx','potm','odp','otp'
 ];
-
 $pdfExtensions = ['pdf'];
 
 if (in_array($fileType, $wordExtensions, true)) {
@@ -169,21 +223,18 @@ if (in_array($fileType, $wordExtensions, true)) {
     $documentType = 'word';
 
 } elseif (
-    !$isDraftMode &&
     in_array($fileType, $spreadsheetExtensions, true)
 ) {
 
     $documentType = 'cell';
 
 } elseif (
-    !$isDraftMode &&
     in_array($fileType, $presentationExtensions, true)
 ) {
 
     $documentType = 'slide';
 
 } elseif (
-    !$isDraftMode &&
     in_array($fileType, $pdfExtensions, true)
 ) {
 
@@ -200,6 +251,18 @@ if (in_array($fileType, $wordExtensions, true)) {
 }
 
 $pluginEditorType = $documentType;
+
+/*
+ * Format the signature plugin exports as the editable working copy next
+ * to the signed PDF. Older formats (doc, xls, ppt, rtf, txt...) are
+ * upgraded to their modern equivalent.
+ */
+$sourceFormat = [
+    'word' => in_array($fileType, ['odt', 'ott'], true) ? 'odt' : 'docx',
+    'cell' => in_array($fileType, ['ods', 'ots'], true) ? 'ods' : 'xlsx',
+    'slide' => in_array($fileType, ['odp', 'otp'], true) ? 'odp' : 'pptx',
+    'pdf' => 'pdf'
+][$documentType] ?? 'docx';
 
 /*
 |--------------------------------------------------------------------------
@@ -310,16 +373,15 @@ if ($isDraftMode) {
 
 } else {
 
-    $fileToken = hash_hmac(
-        'sha256',
-        (string) $id,
-        ONLYOFFICE_JWT_SECRET
-    );
+    $linkExpires = time() + ONLYOFFICE_LINK_TTL;
+
+    $fileToken = signedLinkToken('editor-file', [$id], $linkExpires);
 
     $documentUrl =
         $appBaseUrl .
         '/api/documents/editor-file.php' .
         '?id=' . urlencode((string) $id) .
+        '&expires=' . $linkExpires .
         '&token=' . urlencode($fileToken);
 
     $callbackUrl =
@@ -378,6 +440,7 @@ if ($isDraftMode) {
         'draftToken' => $draftToken,
         'documentId' => (string) $draftId,
         'originalFileType' => $fileType,
+        'sourceFormat' => $sourceFormat,
         'apiUrl' => $generateSignedCopyUrl,
         'returnUrl' => $returnUrl,
         'editorType' => $pluginEditorType
@@ -385,12 +448,12 @@ if ($isDraftMode) {
 
 } else {
 
-    $signedCopyPayload = $id . '|' . $userId;
+    $signedCopyExpires = time() + ONLYOFFICE_LINK_TTL;
 
-    $signedCopyToken = hash_hmac(
-        'sha256',
-        $signedCopyPayload,
-        ONLYOFFICE_JWT_SECRET
+    $signedCopyToken = signedLinkToken(
+        'signed-copy',
+        [$id, $userId],
+        $signedCopyExpires
     );
 
     $generateSignedCopyUrl =
@@ -398,6 +461,7 @@ if ($isDraftMode) {
         '/api/documents/generate-signed-copy.php' .
         '?documentId=' . urlencode((string) $id) .
         '&userId=' . urlencode((string) $userId) .
+        '&expires=' . $signedCopyExpires .
         '&token=' . urlencode($signedCopyToken);
 
     /*
@@ -420,6 +484,7 @@ $returnUrl =
         'mode' => 'approval',
         'documentId' => (string) $id,
         'originalFileType' => $fileType,
+        'sourceFormat' => $sourceFormat,
         'apiUrl' => $generateSignedCopyUrl,
         'returnUrl' => $returnUrl,
         'editorType' => $pluginEditorType
@@ -455,6 +520,16 @@ $documentTitle = (string) ($document['title'] ?? $fileName);
 
 $pluginGuid = 'asc.{8D6E9F31-7B54-4E1D-A2C8-9F5B6D734210}';
 
+/*
+ * Cache-busting version for the signature plugin: changes whenever any
+ * plugin file is edited, so browsers never keep using an old copy.
+ */
+$pluginVersion = 0;
+
+foreach (glob(__DIR__ . '/plugins/document-signature/*') ?: [] as $pluginFile) {
+    $pluginVersion = max($pluginVersion, (int) @filemtime($pluginFile));
+}
+
 $editorConfig = [
     'documentType' => $documentType,
     'type' => 'desktop',
@@ -468,16 +543,16 @@ $editorConfig = [
         'url' => $documentUrl,
 
         'permissions' => [
-            'edit' => true,
+            'edit' => $editorCanEdit,
             'download' => true,
             'print' => true,
-            'comment' => true,
-            'review' => true
+            'comment' => $editorCanEdit,
+            'review' => $editorCanEdit
         ]
     ],
 
     'editorConfig' => [
-        'mode' => 'edit',
+        'mode' => $editorCanEdit ? 'edit' : 'view',
         'lang' => 'en',
         'callbackUrl' => $callbackUrl,
 
@@ -487,7 +562,7 @@ $editorConfig = [
             ],
 
             'pluginsData' => [
-                $appBaseUrl . '/plugins/document-signature/config.json'
+                $appBaseUrl . '/plugins/document-signature/config.json?v=' . $pluginVersion
             ],
 
             'options' => [

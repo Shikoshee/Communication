@@ -212,6 +212,7 @@ if ($isAdmin) {
     $totalDocuments = countRows("
         SELECT id
         FROM documents
+        WHERE is_deleted = 0
     ");
 
 } else {
@@ -261,6 +262,7 @@ if ($isAdmin) {
         SELECT id
         FROM documents
         WHERE department_id=?
+        AND is_deleted = 0
         ",
         [
             $departmentId
@@ -304,6 +306,7 @@ if ($isAdmin) {
                 SELECT COUNT(*)
                 FROM documents doc
                 WHERE doc.department_id = d.id
+                AND doc.is_deleted = 0
             ) AS document_count
 
         FROM departments d
@@ -335,6 +338,7 @@ if ($isAdmin) {
                 SELECT COUNT(*)
                 FROM documents doc
                 WHERE doc.department_id = d.id
+                AND doc.is_deleted = 0
             ) AS document_count
 
         FROM departments d
@@ -946,17 +950,13 @@ function departmentIcon($name)
 
 
     <div
-        class="department-card"
-        onclick="viewDepartment(
-            <?= (int)$card['id'] ?>
-        )"
-        data-department="<?= htmlspecialchars(
-            strtolower(
-                $card['name']
-            ),
-            ENT_QUOTES
-        ) ?>"
-    >
+    class="department-card"
+    onclick="window.location.href='departments-view.php?id=<?= (int)$card['id'] ?>'"
+    data-department="<?= htmlspecialchars(
+        strtolower($card['name']),
+        ENT_QUOTES
+    ) ?>"
+>
 
 
         <i
@@ -974,12 +974,12 @@ function departmentIcon($name)
 
 
         <h3>
-
-            <?= htmlspecialchars(
-                $card['name']
-            ) ?>
-
-        </h3>
+    <?= ucwords(
+        htmlspecialchars(
+            $card['name']
+        )
+    ) ?>
+</h3>
 
 
         <p>
@@ -1228,16 +1228,13 @@ function departmentIcon($name)
                 <td>
 
 
-                    <button
-                        class="view-btn"
-                        onclick="event.stopPropagation(); viewDepartment(
-                            <?= (int)$department['id'] ?>
-                        )"
-                    >
-
-                        <i class="fa fa-eye"></i>
-
-                    </button>
+                    <a
+    href="departments-view.php?id=<?= (int)$department['id'] ?>"
+    class="view-btn"
+    onclick="event.stopPropagation();"
+>
+    <i class="fa fa-eye"></i>
+</a>
 
 
                     <?php if ($isAdmin) { ?>

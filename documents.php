@@ -1,1039 +1,178 @@
 <?php
-
 require_once 'includes/config.php';
 require_once 'includes/auth.php';
 require_once 'includes/Permission.php';
+require_once 'includes/Dashboard.php';
+require_once __DIR__ . '/includes/RecycleBin.php';
 
 Auth::protect();
 
+// Documents kept in the recycle bin for 30 days are deleted permanently.
+RecycleBin::purgeExpiredIfDue();
+
 $user = Auth::getCurrentUser();
-
-/*
-|--------------------------------------------------------------------------
-| DOCUMENT PERMISSIONS
-|--------------------------------------------------------------------------
-*/
-
-$canView    = Permission::canView();
-$canEdit    = Permission::canEdit();
-$canApprove = Permission::canApprove();
-$canDelete  = Permission::canDelete();
-$canShare   = Permission::canShare();
-
 $userId = (int)($user['id'] ?? 0);
-$userRole = strtolower(trim($user['role'] ?? 'user'));
+$userRole = strtolower(trim((string)($user['role'] ?? 'user')));
+$departmentId = (int)($user['department_id'] ?? 0);
 
-/*
-|--------------------------------------------------------------------------
-| CURRENT USER DOCUMENT PERMISSIONS
-|--------------------------------------------------------------------------
-*/
+if ($departmentId <= 0) {
+    $row = fetchRow('SELECT department_id FROM users WHERE id = ? LIMIT 1', [$userId]);
+    $departmentId = (int)($row['department_id'] ?? 0);
+}
 
-$canView    = Permission::canView();
-$canEdit    = Permission::canEdit();
+$canView = Permission::canView();
 $canApprove = Permission::canApprove();
-$canDelete  = Permission::canDelete();
-$canShare   = Permission::canShare();
+$canDelete = Permission::canDelete();
+$canShare = Permission::canShare();
 
-if (!$canView) {
-    die("You do not have permission to view documents.");
+// Everyone sees the documents they are entitled to (see includes/Permission.php);
+// the "View" permission widens that to the whole department.
+
+$isAdmin = in_array($userRole, ['admin', 'administrator'], true);
+$isManager = $userRole === 'manager' || str_contains($userRole, 'manager');
+
+$documents = Dashboard::getScopedDocuments($userId, $userRole, $departmentId);
+$stats = Dashboard::getStatistics($userId, $userRole, $departmentId, $documents);
+
+$departments = [];
+foreach ($documents as $document) {
+    $name = trim((string)($document['department_name'] ?? ''));
+    if ($name !== '') $departments[strtolower($name)] = $name;
 }
-/*
-|--------------------------------------------------------------------------
-| HELPER
-|--------------------------------------------------------------------------
-|
-| Documents created before the approval-status logic was introduced may
-| contain NULL or empty status values.
-|
-| In this application, an empty status means the document is still
-| waiting for approval.
-|
-*/
+asort($departments);
 
+$pageTitle = $isAdmin ? 'All Documents' : ($isManager ? 'Department Documents' : 'My Documents');
+$pageDescription = $isAdmin
+    ? 'View and manage organization-wide documents.'
+    : ($isManager ? 'View and manage documents in your department.' : 'View and manage documents related to your account.');
 
-function normalizeDocumentStatus($status)
-{
-    $status = strtolower(trim((string) $status));
-
-    if (in_array($status, [
-        '',
-        'pending',
-        'pending_manager_approval',
-        'pending_final_approval'
-    ], true)) {
-        return 'pending';
-    }
-
-    if ($status === 'approved') {
-        return 'approved';
-    }
-
-    if ($status === 'rejected') {
-        return 'rejected';
-    }
-
-    return $status;
-}
-/*
-|--------------------------------------------------------------------------
-| STATISTICS
-|--------------------------------------------------------------------------
-*/
-
-/*
- * Documents uploaded by me
- */
-$totalDocuments = (int)(
-    fetchRow(
-        "SELECT COUNT(*) AS total
-         FROM documents
-         WHERE uploaded_by = ?
-         AND is_deleted = 0",
-        [$userId]
-    )['total'] ?? 0
-);
-
-
-/*
- * Documents I approved
- */
-$approvedDocuments = (int)(
-    fetchRow(
-        "SELECT COUNT(*) AS total
-         FROM documents
-         WHERE reviewed_by = ?
-         AND is_deleted = 0
-         AND status = 'approved'",
-        [$userId]
-    )['total'] ?? 0
-);
-
-
-/*
- * My documents still pending
- */
-$pendingDocuments = (int)(
-    fetchRow(
-        "SELECT COUNT(*) AS total
-         FROM documents
-         WHERE uploaded_by = ?
-         AND is_deleted = 0
-         AND (
-             status = 'pending'
-             OR status IS NULL
-             OR TRIM(status) = ''
-         )",
-        [$userId]
-    )['total'] ?? 0
-);
-
-
-/*
- * Documents I rejected
- */
-$rejectedDocuments = (int)(
-    fetchRow(
-        "SELECT COUNT(*) AS total
-         FROM documents
-         WHERE reviewed_by = ?
-         AND is_deleted = 0
-         AND status = 'rejected'",
-        [$userId]
-    )['total'] ?? 0
-);
-
-
-/*
- * Documents shared by me
- */
-$sharedDocuments = (int)(
-    fetchRow(
-        "SELECT COUNT(DISTINCT ds.document_id) AS total
-         FROM document_shares ds
-         INNER JOIN documents d
-             ON d.id = ds.document_id
-         WHERE ds.shared_by = ?
-         AND d.is_deleted = 0",
-        [$userId]
-    )['total'] ?? 0
-);
-
-
-/*
- * Documents shared with me
- */
-$receivedDocuments = (int)(
-    fetchRow(
-        "SELECT COUNT(DISTINCT ds.document_id) AS total
-         FROM document_shares ds
-         INNER JOIN documents d
-             ON d.id = ds.document_id
-         WHERE ds.user_id = ?
-         AND d.is_deleted = 0",
-        [$userId]
-    )['total'] ?? 0
-);
-
-/*
-|--------------------------------------------------------------------------
-| LOAD USER-RELATED DOCUMENTS
-|--------------------------------------------------------------------------
-*/
-$documents = fetchAll(
-"
-SELECT DISTINCT
-
-    doc.*,
-
-    d.name AS department_name,
-
-    CONCAT(
-        IFNULL(u.first_name, ''),
-        ' ',
-        IFNULL(u.last_name, '')
-    ) AS owner_name,
-
-    CONCAT(
-        IFNULL(su.first_name, ''),
-        ' ',
-        IFNULL(su.last_name, '')
-    ) AS shared_by_name
-
-FROM documents doc
-
-LEFT JOIN departments d
-    ON d.id = doc.department_id
-
-LEFT JOIN users u
-    ON u.id = doc.uploaded_by
-
-LEFT JOIN document_shares ds
-    ON ds.document_id = doc.id
-
-LEFT JOIN users su
-    ON su.id = ds.shared_by
-
-WHERE
-
-    /* ==========================================================
-       CRITICAL:
-       Documents in Recycle Bin must NEVER appear here.
-       ========================================================== */
-
-    COALESCE(doc.is_deleted, 0) = 0
-
-    AND
-
-    (
-        doc.uploaded_by = ?
-
-        OR doc.reviewed_by = ?
-
-        OR ds.user_id = ?
-
-        OR ds.shared_by = ?
-
-        OR doc.department_id = (
-            SELECT department_id
-            FROM users
-            WHERE id = ?
-            LIMIT 1
-        )
-
-        OR ? IN ('admin', 'administrator')
-    )
-
-ORDER BY
-
-    COALESCE(
-        doc.updated_at,
-        doc.created_at
-    ) DESC
-",
-[
-    $userId,
-    $userId,
-    $userId,
-    $userId,
-    $userId,
-    $userRole
-]
-);
-
-/*
-|--------------------------------------------------------------------------
-| LOAD RELEVANT DEPARTMENTS
-|--------------------------------------------------------------------------
-*/
-
-$departments = fetchAll(
-"
-SELECT DISTINCT
-
-    d.id,
-    d.name
-
-FROM departments d
-
-INNER JOIN documents doc
-    ON doc.department_id = d.id
-
-LEFT JOIN document_shares ds
-    ON ds.document_id = doc.id
-
-WHERE
-
-    COALESCE(doc.is_deleted, 0) = 0
-
-    AND
-
-    (
-        doc.uploaded_by = ?
-        OR doc.reviewed_by = ?
-        OR ds.shared_by = ?
-        OR ds.user_id = ?
-    )
-
-ORDER BY d.name
-",
-[
-    $userId,
-    $userId,
-    $userId,
-    $userId
-]
-);
-
-include "includes/header.php";
-include "includes/sidebar.php";
-include "includes/navbar.php";
-
+include 'includes/header.php';
+include 'includes/sidebar.php';
+include 'includes/navbar.php';
 ?>
-
-<link rel="stylesheet" href="assets/css/documents.css">
-
-
-<div class="page-header">
-
-    <div>
-
-        <h1>
-            My Documents
-        </h1>
-
-        <p>
-            View and manage documents related to your account.
-        </p>
-
+<link rel="stylesheet" href="assets/css/documents.css?v=2">
+<div class="documents-page">
+    <div class="page-header documents-header">
+        <div><span class="documents-eyebrow">Library</span><h1><?= htmlspecialchars($pageTitle) ?></h1><p><?= htmlspecialchars($pageDescription) ?></p></div>
+        <a href="upload.php" class="upload-btn"><i class="fa fa-upload"></i> Upload Document</a>
     </div>
 
-
-    <a href="upload.php" class="upload-btn">
-
-        <i class="fa fa-upload"></i>
-
-        Upload Document
-
-    </a>
-
-</div>
-
-
-<!-- ==========================================================
-     SUMMARY
-========================================================== -->
-
-<div class="document-summary">
-
-
-    <div class="summary-card blue">
-
-        <i class="fa fa-file"></i>
-
-        <div>
-
-            <h2>
-                <?= $totalDocuments ?>
-            </h2>
-
-            <p>
-                My Documents
-            </p>
-
+    <div class="document-summary">
+        <?php
+        $cards = $isAdmin
+            ? [
+                ['blue','fa-file',$stats['total_documents'],'Total Documents'],
+                ['green','fa-check-circle',$stats['approved_documents'],'Approved'],
+                ['orange','fa-clock',$stats['pending_documents'],'Pending'],
+                ['red','fa-times-circle',$stats['rejected_documents'],'Rejected'],
+                ['purple','fa-share-alt',$stats['shared_documents'],'Shared'],
+                ['cyan','fa-users',$stats['users'],'Active Users']
+            ]
+            : ($isManager
+                ? [
+                    ['blue','fa-file',$stats['total_documents'],'Department Documents'],
+                    ['green','fa-check-circle',$stats['approved_documents'],'Approved'],
+                    ['orange','fa-clock',$stats['pending_documents'],'Pending'],
+                    ['red','fa-times-circle',$stats['rejected_documents'],'Rejected'],
+                    ['purple','fa-share-alt',$stats['shared_documents'],'Shared'],
+                    ['cyan','fa-users',$stats['users'],'Department Users']
+                ]
+                : [
+                    ['blue','fa-file',$stats['total_documents'],'My Documents'],
+                    ['green','fa-check-circle',$stats['approved_documents'],'Approved'],
+                    ['orange','fa-clock',$stats['pending_documents'],'Pending'],
+                    ['red','fa-times-circle',$stats['rejected_documents'],'Rejected'],
+                    ['purple','fa-share-alt',$stats['shared_documents'],'Shared'],
+                    ['cyan','fa-inbox',$stats['received_documents'],'Received']
+                ]);
+        ?>
+        <?php foreach ($cards as $card): ?>
+        <?php $statKey = strtolower(trim((string)$card[3])); ?>
+        <div class="summary-card <?= htmlspecialchars($card[0]) ?>" data-stat-label="<?= htmlspecialchars($statKey) ?>">
+            <i class="fa <?= htmlspecialchars($card[1]) ?>"></i>
+            <div>
+                <h2><?= (int)$card[2] ?></h2>
+                <p><?= htmlspecialchars($card[3]) ?></p>
+            </div>
         </div>
-
+        <?php endforeach; ?>
     </div>
 
-
-    <div class="summary-card green">
-
-        <i class="fa fa-check-circle"></i>
-
-        <div>
-
-            <h2>
-                <?= $approvedDocuments ?>
-            </h2>
-
-            <p>
-                Approved by Me
-            </p>
-
-        </div>
-
-    </div>
-
-
-    <div class="summary-card orange">
-
-        <i class="fa fa-clock"></i>
-
-        <div>
-
-            <h2>
-                <?= $pendingDocuments ?>
-            </h2>
-
-            <p>
-                My Pending
-            </p>
-
-        </div>
-
-    </div>
-
-
-    <div class="summary-card red">
-
-        <i class="fa fa-times-circle"></i>
-
-        <div>
-
-            <h2>
-                <?= $rejectedDocuments ?>
-            </h2>
-
-            <p>
-                Rejected by Me
-            </p>
-
-        </div>
-
-    </div>
-
-
-    <div class="summary-card purple">
-
-        <i class="fa fa-share-alt"></i>
-
-        <div>
-
-            <h2>
-                <?= $sharedDocuments ?>
-            </h2>
-
-            <p>
-                Shared by Me
-            </p>
-
-        </div>
-
-    </div>
-
-
-    <div class="summary-card cyan">
-
-        <i class="fa fa-inbox"></i>
-
-        <div>
-
-            <h2>
-                <?= $receivedDocuments ?>
-            </h2>
-
-            <p>
-                Shared With Me
-            </p>
-
-        </div>
-
-    </div>
-
-</div>
-
-
-<!-- ==========================================================
-     FILTERS
-========================================================== -->
-
-<div class="document-controls">
-
-
-    <div class="search-box">
-
-        <i class="fa fa-search"></i>
-
-        <input
-            type="text"
-            id="documentSearch"
-            placeholder="Search my documents..."
-        >
-
-    </div>
-
-
-    <select id="departmentFilter">
-
-        <option value="">
-            All My Departments
-        </option>
-
-        <?php foreach($departments as $dept){ ?>
-
-            <option
-                value="<?= htmlspecialchars(
-                    strtolower($dept['name']),
-                    ENT_QUOTES
-                ) ?>"
-            >
-                <?= htmlspecialchars($dept['name']) ?>
-            </option>
-
-        <?php } ?>
-
-    </select>
-
-
-    <select id="statusFilter">
-
-        <option value="">
-            All Status
-        </option>
-
-        <option value="approved">
-            Approved
-        </option>
-
-        <option value="pending">
-            Pending
-        </option>
-
-        <option value="rejected">
-            Rejected
-        </option>
-
-    </select>
-
-</div>
-
-
-<!-- ==========================================================
-     DOCUMENT TABLE
-========================================================== -->
-
-<div class="document-card">
-
-    <table>
-
-        <thead>
-
-            <tr>
-
-                <th>Document</th>
-                <th>Department</th>
-                <th>Owner</th>
-                <th>Status</th>
-                <th>Version</th>
-                <th>Date</th>
-                <th>Actions</th>
-
-            </tr>
-
-        </thead>
-
-
-        <tbody id="documentsTable">
-
-
-        <?php if(empty($documents)){ ?>
-
-            <tr>
-
-                <td
-                    colspan="7"
-                    style="text-align:center;padding:30px;"
-                >
-
-                    <i class="fa fa-folder-open"></i>
-
-                    <p>
-                        No documents are related to your account yet.
-                    </p>
-
-                </td>
-
-            </tr>
-
-        <?php } ?>
-
-
-        <?php foreach($documents as $doc){ ?>
-
+    <section class="document-panel">
+        <div class="document-panel-header"><div><h2>Document library</h2><p>Search or filter the documents available in this view.</p></div><span class="document-count"><span id="visibleDocumentCount"><?= count($documents) ?></span> documents</span></div>
+        <div class="document-controls"><div class="search-box"><i class="fa fa-search"></i><input type="search" id="documentSearch" placeholder="Search documents by title..." autocomplete="off"></div><select id="departmentFilter"><option value="">All Departments</option><?php foreach ($departments as $key=>$name): ?><option value="<?= htmlspecialchars($key) ?>"><?= htmlspecialchars($name) ?></option><?php endforeach; ?></select><select id="statusFilter"><option value="">All Statuses</option><option value="approved">Approved</option><option value="pending">Pending</option><option value="rejected">Rejected</option></select><button type="button" class="clear-filters" id="clearDocumentFilters"><i class="fa fa-rotate-left"></i> Reset</button></div>
+
+        <div class="document-card"><table><thead><tr><th>Document</th><th>Department</th><th>Owner</th><th>Status</th><th>Version</th><th>Date</th><th>Actions</th></tr></thead><tbody id="documentsTable">
+            <?php if (empty($documents)): ?><tr><td colspan="7" class="empty-documents"><i class="fa fa-folder-open"></i><p>No documents are available in this view.</p></td></tr><?php endif; ?>
             <?php
-
-            /*
-             * ==========================================================
-             * NORMALIZE STATUS
-             * ==========================================================
-             *
-             * This is the important fix.
-             *
-             * Database:
-             *
-             * NULL       -> pending
-             * ''         -> pending
-             * pending    -> pending
-             * approved   -> approved
-             * rejected   -> rejected
-             *
-             */
-
-            $status = normalizeDocumentStatus(
-                $doc['status'] ?? null
-            );
-
-
-            $title =
-                $doc['title'] ?? 'Untitled Document';
-
-            $department =
-                $doc['department_name'] ?? 'No Department';
-
-            $owner =
-                trim($doc['owner_name'] ?? '');
-
-            if ($owner === '') {
-                $owner = '-';
-            }
-
-
-            /*
-             * FILE TYPE
-             */
-
-            $fileType = strtolower(
-                trim($doc['file_type'] ?? '')
-            );
-
-
-         
-/*
-|--------------------------------------------------------------------------
-| ORIGINAL AND SIGNED FILE PATHS
-|--------------------------------------------------------------------------
-*/
-
-
-/*
-|--------------------------------------------------------------------------
-| Select the document to display
-|--------------------------------------------------------------------------
-| Prefer the newly generated signed copy whenever it exists.
-| Keep file_path unchanged so the original upload is preserved.
-|--------------------------------------------------------------------------
-*/
-
-$originalFilePath = trim((string)($doc['file_path'] ?? ''));
-$signedFilePath   = trim((string)($doc['reviewed_file'] ?? ''));
-
-$useSignedCopy = ($signedFilePath !== '');
-
-$effectiveFilePath = $useSignedCopy
-    ? $signedFilePath
-    : $originalFilePath;
-
-// Determine the original document type.
-$originalExtension = strtolower(
-    pathinfo(parse_url($originalFilePath, PHP_URL_PATH) ?: $originalFilePath, PATHINFO_EXTENSION)
-);
-
-$isWord = in_array($originalExtension, [
-    'doc', 'docx', 'docm', 'dot', 'dotx', 'odt', 'rtf', 'txt'
-], true);
-
-$isExcel = in_array($originalExtension, [
-    'xls', 'xlsx', 'xlsm', 'ods', 'csv'
-], true);
-
-// Build the URL for the selected document.
-if (
-    preg_match('~^https?://~i', $effectiveFilePath)
-) {
-    $documentUrl = $effectiveFilePath;
-} else {
-    $relativePath = ltrim(str_replace('\\', '/', $effectiveFilePath), '/');
-    $documentUrl = rtrim(APP_URL, '/') . '/' . $relativePath;
-}
-/*
- * Do not force HTTPS URLs back to localhost.
- * Remote users and ONLYOFFICE must use the correct public hostname.
- */
-
-
-            /*
-             * FORCE LOCALHOST HTTP
-             */
-
-            $documentUrl = preg_replace(
-                '#^https://localhost#i',
-                'http://localhost',
-                $documentUrl
-            );
-
-
-            /*
-             * FILE ICON
-             */
-
-            $fileIcon = 'fa-file';
-
-if (
-    str_contains($fileType, 'pdf') ||
-    $originalExtension === 'pdf'
-) {
-    $fileIcon = 'fa-file-pdf pdf';
-}elseif (
-                str_contains($fileType, 'word') ||
-                str_contains($fileType, 'doc') ||
-                $isWord
-            ) {
-
-                $fileIcon = 'fa-file-word word';
-
-            } elseif (
-                str_contains($fileType, 'excel') ||
-                str_contains($fileType, 'sheet') ||
-                str_contains($fileType, 'xls') ||
-                $isExcel
-            ) {
-
-                $fileIcon = 'fa-file-excel';
-
-            } elseif (
-                str_contains($fileType, 'image') ||
-                str_contains($fileType, 'jpg') ||
-                str_contains($fileType, 'jpeg') ||
-                str_contains($fileType, 'png')
-            ) {
-
-                $fileIcon = 'fa-file-image';
-
-            }
-
+            require_once __DIR__ . '/includes/ApprovalChain.php';
+            require_once __DIR__ . '/includes/DocumentAccess.php';
+            $chainSummaries = ApprovalChain::summaries(array_column($documents, 'id'));
+            $viewerId = (int)($user['id'] ?? ($_SESSION['user_id'] ?? 0));
+            $viewerIsAdmin = securityIsAdminRole($user['role'] ?? ($_SESSION['role'] ?? ''));
             ?>
-
-
-            <tr
-
-                data-name="<?= htmlspecialchars(
-                    strtolower($title),
-                    ENT_QUOTES
-                ) ?>"
-
-                data-department="<?= htmlspecialchars(
-                    strtolower($department),
-                    ENT_QUOTES
-                ) ?>"
-
-                data-status="<?= htmlspecialchars(
-                    $status,
-                    ENT_QUOTES
-                ) ?>"
-            >
-
-
-                <!-- DOCUMENT -->
-
-                <td>
-
-                    <i class="fa <?= $fileIcon ?>"></i>
-
-                    <?= htmlspecialchars($title) ?>
-
+            <?php foreach ($documents as $doc):
+                $status = Dashboard::normalizeDocumentStatus($doc['status'] ?? '');
+                $chainInfo = $chainSummaries[(int)$doc['id']] ?? null;
+                $stageHint = ($chainInfo && $chainInfo['current'] !== null)
+                    ? ($chainInfo['current'] >= $chainInfo['total']
+                        ? ($chainInfo['total'] > 1 ? 'Final stage' : 'Awaiting approver')
+                        : 'Stage ' . $chainInfo['current'] . ' of ' . $chainInfo['total'])
+                    : '';
+                $canDecideHere = !$chainInfo || $viewerIsAdmin || (int)$chainInfo['approver_id'] === $viewerId;
+                $title = $doc['title'] ?? 'Untitled Document';
+                $department = $doc['department_name'] ?? 'No Department';
+                $owner = trim((string)($doc['owner_name'] ?? '')) ?: '-';
+                $initial = strtoupper(substr($owner !== '-' ? $owner : 'U', 0, 1));
+                $originalPath = trim((string)($doc['file_path'] ?? ''));
+                $signedPath = trim((string)($doc['reviewed_file'] ?? ''));
+                $path = $signedPath !== '' ? $signedPath : $originalPath;
+                $parsed = parse_url($path, PHP_URL_PATH);
+                $extension = strtolower(pathinfo($parsed ?: $path, PATHINFO_EXTENSION));
+                $onlyOfficeExtensions = [
+                    'pdf',
+                    'doc','docx','docm','dot','dotx','dotm','odt','ott','rtf','txt',
+                    'xls','xlsx','xlsm','xlsb','xlt','xltx','xltm','ods','ots','csv','tsv',
+                    'ppt','pptx','pptm','pps','ppsx','ppsm','pot','potx','potm','odp','otp'
+                ];
+                $canOpenInOnlyOffice = in_array($extension, $onlyOfficeExtensions, true);
+                // Files are served through file.php (access-checked), never directly.
+                $url = DocumentAccess::fileUrl($path);
+                $downloadUrl = DocumentAccess::fileUrl($path, true);
+                $wordTypes = ['doc','docx','docm','dot','dotx','dotm','odt','ott','rtf','txt'];
+                $cellTypes = ['xls','xlsx','xlsm','xlsb','xlt','xltx','xltm','ods','ots','csv','tsv'];
+                $slideTypes = ['ppt','pptx','pptm','pps','ppsx','ppsm','pot','potx','potm','odp','otp'];
+                if ($extension === 'pdf') $icon = 'fa-file-pdf pdf';
+                elseif (in_array($extension, $wordTypes, true)) $icon = 'fa-file-word word';
+                elseif (in_array($extension, $cellTypes, true)) $icon = 'fa-file-excel excel';
+                elseif (in_array($extension, $slideTypes, true)) $icon = 'fa-file-powerpoint powerpoint';
+                elseif (in_array($extension, ['jpg','jpeg','png','gif','webp'], true)) $icon = 'fa-file-image image';
+                else $icon = 'fa-file';
+            ?>
+            <tr data-name="<?= htmlspecialchars(strtolower($title)) ?>" data-department="<?= htmlspecialchars(strtolower($department)) ?>" data-status="<?= htmlspecialchars($status) ?>">
+                <td><div class="document-cell"><span class="file-tile"><i class="fa <?= htmlspecialchars($icon) ?>"></i></span><div><strong><?= htmlspecialchars($title) ?></strong><small><?= htmlspecialchars(strtoupper($extension ?: 'FILE')) ?></small></div></div></td>
+                <td><?= htmlspecialchars($department) ?></td>
+                <td><div class="owner-cell"><span class="owner-avatar"><?= htmlspecialchars($initial) ?></span><div class="owner-copy"><strong><?= htmlspecialchars($owner) ?></strong><?php if (!empty($doc['shared_by_name'])): ?><span class="owner-shared"><i class="fa fa-share-nodes"></i> Shared by <strong><?= htmlspecialchars($doc['shared_by_name']) ?></strong></span><?php else: ?><span class="owner-shared owner-original"><i class="fa fa-user"></i> Owner</span><?php endif; ?></div></div></td>
+                <td><span class="status <?= htmlspecialchars($status) ?>"><?= htmlspecialchars(ucfirst($status)) ?></span><?php if ($stageHint !== ''): ?><small class="stage-hint" style="display:block;margin-top:4px;color:#64748b;font-size:12px" title="<?= htmlspecialchars('Waiting on ' . ($chainInfo['approver_name'] ?: 'approver')) ?>"><?= htmlspecialchars($stageHint) ?></small><?php endif; ?></td>
+                <td><span class="version-pill">v<?= htmlspecialchars($doc['version'] ?? '1') ?></span></td>
+                <td><?= !empty($doc['created_at']) ? date('d M Y', strtotime($doc['created_at'])) : '-' ?></td>
+                <td class="actions-cell">
+                    <?php if ($path !== ''): ?>
+                        <a href="<?= htmlspecialchars($canOpenInOnlyOffice ? DocumentAccess::viewDocumentUrl((int)$doc['id']) : $url) ?>" target="_blank" rel="noopener" class="action view" title="View"><i class="fa fa-eye"></i></a>
+                        <?php if ($canOpenInOnlyOffice && $status !== 'approved' && Permission::canEditDocument($doc)): ?><a href="<?= htmlspecialchars(rtrim(APP_URL,'/').'/document-editor.php?id='.(int)$doc['id']) ?>" target="_blank" rel="noopener" class="action edit" title="Edit in ONLYOFFICE"><i class="fa fa-pen-to-square"></i></a><?php endif; ?>
+                        <a href="<?= htmlspecialchars($downloadUrl) ?>" class="action download" title="Download"><i class="fa fa-download"></i></a>
+                    <?php endif; ?>
+                    <?php if ($canApprove && $status === 'pending' && $canDecideHere): ?><button type="button" class="action approve" onclick="approveDocument(<?= (int)$doc['id'] ?>)" title="Approve"><i class="fa fa-check"></i></button><button type="button" class="action reject" onclick="rejectDocument(<?= (int)$doc['id'] ?>)" title="Reject"><i class="fa fa-times"></i></button><?php endif; ?>
+                    <?php if ($chainInfo): ?><a href="review-document.php?id=<?= (int)$doc['id'] ?>" class="action track" title="Track approval progress"><i class="fa fa-route"></i></a><?php endif; ?>
+                    <a href="document-history.php?id=<?= (int)$doc['id'] ?>" class="action history" title="History: who changed what, and when"><i class="fa fa-clock-rotate-left"></i></a>
+                    <?php if (Permission::canShareDocument($doc)): ?><button type="button" class="action share" onclick="shareDocument(<?= (int)$doc['id'] ?>)" title="Share"><i class="fa fa-share"></i></button><?php endif; ?>
+                    <?php if (Permission::canDeleteDocument($doc)): ?><button type="button" class="action delete" onclick='deleteDocument(<?= (int)$doc['id'] ?>, <?= json_encode($title, JSON_HEX_APOS|JSON_HEX_QUOT|JSON_HEX_TAG|JSON_HEX_AMP) ?>)' title="Move to Recycle Bin"><i class="fa fa-trash"></i></button><?php endif; ?>
                 </td>
-
-
-                <!-- DEPARTMENT -->
-
-                <td>
-
-                    <?= htmlspecialchars($department) ?>
-
-                </td>
-
-
-                <!-- OWNER -->
-
-                <td>
-
-                    <?= htmlspecialchars($owner) ?>
-
-
-                    <?php if (!empty($doc['shared_by_name'])) { ?>
-
-                        <div style="
-                            font-size:12px;
-                            color:#777;
-                            margin-top:4px;
-                        ">
-
-                            <i class="fa fa-share"></i>
-
-                            Shared by
-
-                            <strong>
-                                <?= htmlspecialchars(
-                                    trim($doc['shared_by_name'])
-                                ) ?>
-                            </strong>
-
-                        </div>
-
-                    <?php } ?>
-
-                </td>
-
-
-                <!-- STATUS -->
-
-                <td>
-
-                    <?php
-
-                    /*
-                     * Status label is now guaranteed to contain
-                     * pending / approved / rejected.
-                     */
-
-                    $statusLabel = ucfirst($status);
-
-                    ?>
-
-                    <span
-                        class="status <?= htmlspecialchars(
-                            $status,
-                            ENT_QUOTES
-                        ) ?>"
-                    >
-
-                        <?= htmlspecialchars($statusLabel) ?>
-
-                    </span>
-
-                </td>
-
-
-                <!-- VERSION -->
-
-                <td>
-
-                    v<?= htmlspecialchars(
-                        $doc['version'] ?? '1'
-                    ) ?>
-
-                </td>
-
-
-                <!-- DATE -->
-
-                <td>
-
-                    <?= !empty($doc['created_at'])
-
-                        ? date(
-                            "d M Y",
-                            strtotime($doc['created_at'])
-                        )
-
-                        : '-'
-
-                    ?>
-
-                </td>
-
-
-               <!-- ACTIONS -->
-
-<td>
-
-  
-<!-- ==================================================
-     OPEN DOCUMENT / VIEW SIGNED COPY / DOWNLOAD
-=================================================== -->
-
-<?php if ($canView && $effectiveFilePath !== '') { ?>
-
-    <?php if ($useSignedCopy) { ?>
-
-        <!-- Approved documents open as the signed PDF -->
-        <a
-            href="<?= htmlspecialchars($documentUrl, ENT_QUOTES, 'UTF-8') ?>"
-            target="_blank"
-            rel="noopener"
-            class="action view"
-            title="View Approved Signed Document"
-        >
-            <i class="fa fa-eye"></i>
-        </a>
-
-    <?php } elseif ($isWord) { ?>
-
-        <!-- Pending Word documents open in ONLYOFFICE -->
-        <a
-            href="<?= htmlspecialchars(
-                rtrim(APP_URL, '/') .
-                '/document-editor.php?id=' .
-                (int)$doc['id'],
-                ENT_QUOTES,
-                'UTF-8'
-            ) ?>"
-            target="_blank"
-            rel="noopener"
-            class="action view"
-            title="Open in ONLYOFFICE to Edit and Sign"
-        >
-            <i class="fa fa-edit"></i>
-        </a>
-
-    <?php } else { ?>
-
-        <!-- Other documents retain their normal view -->
-        <a
-            href="<?= htmlspecialchars($documentUrl, ENT_QUOTES, 'UTF-8') ?>"
-            target="_blank"
-            rel="noopener"
-            class="action view"
-            title="View Document"
-        >
-            <i class="fa fa-eye"></i>
-        </a>
-
-    <?php } ?>
-
-    <!-- Download the signed copy after approval -->
-    <a
-        href="<?= htmlspecialchars($documentUrl, ENT_QUOTES, 'UTF-8') ?>"
-        class="action download"
-        download
-        title="<?= $useSignedCopy
-            ? 'Download Approved Signed Document'
-            : 'Download Document' ?>"
-    >
-        <i class="fa fa-download"></i>
-    </a>
-
-<?php } ?>
-
-
-    <!-- APPROVE / REJECT -->
-
-    <?php if (
-        $canApprove &&
-        $status === 'pending'
-    ) { ?>
-
-        <button
-            type="button"
-            class="action approve"
-            title="Approve Document"
-            onclick="approveDocument(
-                <?= (int)$doc['id'] ?>
-            )"
-        >
-
-            <i class="fa fa-check"></i>
-
-        </button>
-
-
-        <button
-            type="button"
-            class="action reject"
-            title="Reject Document"
-            onclick="rejectDocument(
-                <?= (int)$doc['id'] ?>
-            )"
-        >
-
-            <i class="fa fa-times"></i>
-
-        </button>
-
-    <?php } ?>
-
-
-    <!-- SHARE -->
-
-    <?php if ($canShare) { ?>
-
-        <button
-            type="button"
-            class="action share"
-            title="Share Document"
-            onclick="shareDocument(
-                <?= (int)$doc['id'] ?>
-            )"
-        >
-
-            <i class="fa fa-share"></i>
-
-        </button>
-
-    <?php } ?>
-
-
-    <!-- DELETE -->
-
-    <?php if($canDelete){ ?>
-
-<button
-    type="button"
-    class="action delete"
-    title="Move to Recycle Bin"
-    onclick="deleteDocument(
-        <?= (int)$doc['id'] ?>,
-        '<?= htmlspecialchars(
-            $title,
-            ENT_QUOTES
-        ) ?>'
-    )"
->
-    <i class="fa fa-trash"></i>
-</button>
-
-<?php } ?>
-
-</td>
-
             </tr>
-
-
-        <?php } ?>
-
-
-        </tbody>
-
-    </table>
-
+            <?php endforeach; ?>
+            <tr id="documentFilterEmpty" hidden><td colspan="7"><div class="filter-empty"><i class="fa fa-search"></i> No documents match the selected filters.</div></td></tr>
+        </tbody></table></div>
+    </section>
 </div>
-
-
 <script src="assets/js/documents.js"></script>
-
-
-<?php
-
-include "includes/footer.php";
-
-?>
+<?php include 'includes/footer.php'; ?>

@@ -5,6 +5,9 @@ require_once __DIR__ . '/includes/config.php';
 require_once __DIR__ . '/includes/auth.php';
 require_once __DIR__ . '/includes/Permission.php';
 require_once __DIR__ . '/includes/ApprovalRouter.php';
+require_once __DIR__ . '/includes/ApprovalChain.php';
+require_once __DIR__ . '/includes/approval-tracker.php';
+require_once __DIR__ . '/includes/DocumentAccess.php';
 
 Auth::protect();
 
@@ -40,10 +43,15 @@ $isManager = ($userRole === 'manager');
 
 $canApprove = Permission::canApprove();
 
-if (!$canApprove) {
-    http_response_code(403);
-    exit('You do not have permission to approve documents.');
-}
+// Anyone who is an approver in a chain, or who submitted a document into
+// a chain, can open this page.
+$hasChainWork = ApprovalChain::userHasOpenSteps($userId);
+$submittedDocuments = ApprovalChain::submittedBy($userId, 15);
+$participatingDocuments = ApprovalChain::participatingIn($userId, 15);
+
+// The page is open to every user: anyone can be chosen as an approver.
+// Users without the general "approve" permission only see the stages
+// assigned to them and the documents they submitted.
 
 $userDepartmentId = (int) (
     Permission::getDepartmentId() ?? 0
@@ -55,11 +63,7 @@ $userDepartmentId = (int) (
 |--------------------------------------------------------------------------
 */
 
-$pendingStatuses = [
-    'pending',
-    'pending_manager_approval',
-    'pending_final_approval'
-];
+$pendingStatuses = DocumentStatus::pending();
 
 /*
 |--------------------------------------------------------------------------
@@ -81,6 +85,11 @@ if ($isAdmin || $isManager) {
 
     $pendingDocuments =
         ApprovalRouter::getPendingDocumentsForUser($userId);
+
+} elseif (!$canApprove) {
+
+    // Not a general approver: only chain stages assigned to this user.
+    $pendingDocuments = ApprovalChain::pendingDocumentsFor($userId, false);
 
 } else {
 
@@ -128,6 +137,12 @@ if ($isAdmin || $isManager) {
               OR ds.user_id = ?
           )
 
+          AND NOT EXISTS (
+              SELECT 1
+              FROM document_approval_steps s
+              WHERE s.document_id = d.id
+          )
+
         ORDER BY d.created_at DESC, d.id DESC
         ",
         [
@@ -135,6 +150,12 @@ if ($isAdmin || $isManager) {
             $userDepartmentId,
             $userId
         ]
+    );
+
+    // Plus chain stages assigned to this user.
+    $pendingDocuments = array_merge(
+        ApprovalChain::pendingDocumentsFor($userId, false),
+        is_array($pendingDocuments) ? $pendingDocuments : []
     );
 }
 
@@ -187,15 +208,13 @@ foreach ($pendingDocuments as $doc) {
         continue;
     }
 
-    if (!in_array(
-        $status,
-        ['', 'pending', 'pending_manager_approval', 'pending_final_approval'],
-        true
-    )) {
+    if (!DocumentStatus::isPending($status)) {
         continue;
     }
 
-    $uniqueDocuments[$documentId] = $doc;
+    if (!isset($uniqueDocuments[$documentId])) {
+        $uniqueDocuments[$documentId] = $doc;
+    }
 }
 
 $pendingDocuments = array_values($uniqueDocuments);
@@ -490,19 +509,18 @@ include __DIR__ . '/includes/navbar.php';
                     trim((string) ($doc['status'] ?? 'pending'))
                 );
 
-                switch ($status) {
-                    case 'pending_manager_approval':
-                        $statusLabel = 'Pending Manager Approval';
-                        break;
+                $hasStages = !empty($doc['total_steps']);
 
-                    case 'pending_final_approval':
-                        $statusLabel = 'Pending Final Approval';
-                        break;
+                $statusLabel = DocumentStatus::label(
+                    $status,
+                    $hasStages ? (int) $doc['current_step'] : null,
+                    $hasStages ? (int) $doc['total_steps'] : null
+                );
 
-                    default:
-                        $statusLabel = 'Pending';
-                        break;
-                }
+                $assignedElsewhere = (
+                    $hasStages &&
+                    (int) ($doc['current_approver_id'] ?? 0) !== $userId
+                );
 
                 $documentId = (int) $doc['id'];
 
@@ -511,9 +529,40 @@ include __DIR__ . '/includes/navbar.php';
 
                 <tr>
                     <td>
-                        <i class="fa <?= approvalEscape($fileIcon) ?>"></i>
-                        <?= approvalEscape($title) ?>
-                    </td>
+
+    <div class="document-cell">
+
+        <span class="document-icon">
+
+            <i
+                class="fa <?= approvalEscape($fileIcon) ?>"
+            ></i>
+
+        </span>
+
+        <div>
+
+            <strong>
+                <?= approvalEscape($title) ?>
+            </strong>
+
+            <small>
+                <?= approvalEscape(
+                    strtoupper(
+                        str_replace(
+                            ['fa-file-','-icon'],
+                            '',
+                            $fileIcon
+                        )
+                    )
+                ) ?>
+            </small>
+
+        </div>
+
+    </div>
+
+</td>
 
                     <td><?= approvalEscape($department) ?></td>
 
@@ -531,6 +580,12 @@ include __DIR__ . '/includes/navbar.php';
                         <span class="approval-status pending">
                             <?= approvalEscape($statusLabel) ?>
                         </span>
+
+                        <?php if ($assignedElsewhere): ?>
+                            <small class="assigned-to">
+                                With <?= approvalEscape(trim((string) $doc['current_approver_name'])) ?>
+                            </small>
+                        <?php endif; ?>
                     </td>
 
                     <td>
@@ -551,6 +606,16 @@ include __DIR__ . '/includes/navbar.php';
                             <i class="fa fa-times"></i>
                             Reject
                         </button>
+
+                        <a
+                            href="document-history.php?id=<?= $documentId ?>"
+                            class="review-btn"
+                            title="Who changed what, and when"
+                            style="text-decoration:none"
+                        >
+                            <i class="fa fa-clock-rotate-left"></i>
+                            History
+                        </a>
                     </td>
                 </tr>
 
@@ -559,10 +624,24 @@ include __DIR__ . '/includes/navbar.php';
         <?php else: ?>
 
             <tr>
-                <td colspan="6" style="text-align:center;padding:30px;">
-                    <i class="fa fa-check-circle" style="font-size:30px;"></i>
-                    <p>No pending approval requests.</p>
-                </td>
+                <td colspan="6">
+
+    <div class="empty-approval">
+
+        <i class="fa fa-check-circle"></i>
+
+        <h4>No Pending Approvals</h4>
+
+        <p>
+
+            All approval requests
+            have been processed.
+
+        </p>
+
+    </div>
+
+</td>
             </tr>
 
         <?php endif; ?>
@@ -571,6 +650,82 @@ include __DIR__ . '/includes/navbar.php';
     </table>
 
 </div>
+
+<!-- APPROVAL TRACKERS -->
+
+<?php if (!empty($submittedDocuments) || !empty($participatingDocuments)): ?>
+
+<div class="history-container tracker-container">
+
+    <div class="tracker-tabs" role="tablist">
+        <?php if (!empty($submittedDocuments)): ?>
+            <button type="button" class="tracker-tab active" data-tab="tracker-mine">
+                <i class="fa fa-paper-plane"></i> Documents I uploaded
+                <span><?= count($submittedDocuments) ?></span>
+            </button>
+        <?php endif; ?>
+        <?php if (!empty($participatingDocuments)): ?>
+            <button type="button" class="tracker-tab <?= empty($submittedDocuments) ? 'active' : '' ?>" data-tab="tracker-approving">
+                <i class="fa fa-users"></i> Documents I'm approving
+                <span><?= count($participatingDocuments) ?></span>
+            </button>
+        <?php endif; ?>
+    </div>
+
+    <p class="tracker-intro">
+        <i class="fa fa-route"></i>
+        Follow each document through its approval stages: who has signed, who it is waiting on, and what comes next.
+    </p>
+
+    <?php if (!empty($submittedDocuments)): ?>
+        <div class="tracker-panel" id="tracker-mine">
+            <?php foreach ($submittedDocuments as $item): ?>
+                <?php renderApprovalTrackerCard(
+                    $item,
+                    $userId,
+                    'Uploaded ' . date('d M Y H:i', strtotime((string) $item['created_at']))
+                ); ?>
+            <?php endforeach; ?>
+        </div>
+    <?php endif; ?>
+
+    <?php if (!empty($participatingDocuments)): ?>
+        <div class="tracker-panel" id="tracker-approving" <?= !empty($submittedDocuments) ? 'hidden' : '' ?>>
+            <?php foreach ($participatingDocuments as $item): ?>
+                <?php renderApprovalTrackerCard(
+                    $item,
+                    $userId,
+                    'From ' . (trim((string) $item['owner_name']) ?: 'Unknown') . ' · ' . date('d M Y H:i', strtotime((string) $item['created_at']))
+                ); ?>
+            <?php endforeach; ?>
+        </div>
+    <?php endif; ?>
+
+</div>
+
+<style>
+.approval-status + .assigned-to{display:block;margin-top:4px;color:#64748b;font-size:12px}
+.history-icon.pending{background:#dbeafe;color:#1d4ed8}
+.tracker-tabs{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:6px}
+.tracker-tab{display:inline-flex;align-items:center;gap:6px;padding:8px 14px;border-radius:8px;border:1px solid rgba(127,127,127,.3);background:transparent;color:inherit;cursor:pointer;font-size:14px}
+.tracker-tab span{min-width:20px;padding:0 6px;border-radius:10px;background:rgba(127,127,127,.2);font-size:12px}
+.tracker-tab.active{background:#2563eb;border-color:#2563eb;color:#fff}
+.tracker-tab.active span{background:rgba(255,255,255,.25)}
+.tracker-intro{font-size:13px;opacity:.75;margin:8px 0 12px}
+</style>
+
+<script>
+document.querySelectorAll('.tracker-tab').forEach(function (tab) {
+    tab.addEventListener('click', function () {
+        document.querySelectorAll('.tracker-tab').forEach(function (t) { t.classList.toggle('active', t === tab); });
+        document.querySelectorAll('.tracker-panel').forEach(function (panel) {
+            panel.hidden = panel.id !== tab.dataset.tab;
+        });
+    });
+});
+</script>
+
+<?php endif; ?>
 
 <!-- APPROVAL HISTORY -->
 
@@ -611,7 +766,7 @@ include __DIR__ . '/includes/navbar.php';
                     <?php if (!empty($item['reviewed_file'])): ?>
                         <p>
                             <a
-                                href="<?= approvalEscape($item['reviewed_file']) ?>"
+                                href="<?= approvalEscape(DocumentAccess::viewUrl($item['reviewed_file'])) ?>"
                                 target="_blank"
                                 rel="noopener noreferrer"
                             >

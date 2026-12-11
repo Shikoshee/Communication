@@ -1,1234 +1,181 @@
 <?php
-
-require_once "includes/config.php";
-require_once "includes/auth.php";
-require_once "includes/Dashboard.php";
+require_once 'includes/config.php';
+require_once 'includes/auth.php';
+require_once 'includes/Dashboard.php';
+require_once __DIR__ . '/includes/RecycleBin.php';
 
 Auth::protect();
 
+// Documents kept in the recycle bin for 30 days are deleted permanently.
+RecycleBin::purgeExpiredIfDue();
+
 $user = Auth::getCurrentUser();
+$userId = (int)($user['id'] ?? 0);
+$userRole = strtolower(trim((string)($user['role'] ?? 'user')));
+$departmentId = (int)($user['department_id'] ?? 0);
 
-$userId = (int)(
-    $user['id'] ?? 0
-);
-
-
-$userRole = strtolower(
-    trim(
-        (string)(
-            $user['role'] ?? 'user'
-        )
-    )
-);
-
-
-/*
- * ==========================================================
- * GET DEPARTMENT ID
- * ==========================================================
- *
- * First try the session/current-user array.
- *
- * If it is missing, retrieve it directly from the users table.
- */
-
-$departmentId = (int)(
-    $user['department_id'] ?? 0
-);
-
-
-if($departmentId <= 0){
-
-    $departmentRow = fetchRow(
-
-        "SELECT department_id
-
-         FROM users
-
-         WHERE id=?
-
-         LIMIT 1",
-
-        [
-            $userId
-        ]
-
-    );
-
-
-    $departmentId = (int)(
-        $departmentRow['department_id'] ?? 0
-    );
-
+if ($userId <= 0) {
+    die('Invalid user session.');
 }
 
-
-/*
- * ==========================================================
- * VALIDATE USER
- * ==========================================================
- */
-
-if($userId <= 0){
-
-    die("Invalid user session.");
-
+if ($departmentId <= 0) {
+    $row = fetchRow('SELECT department_id FROM users WHERE id = ? LIMIT 1', [$userId]);
+    $departmentId = (int)($row['department_id'] ?? 0);
 }
 
+$isAdmin = in_array($userRole, ['admin', 'administrator'], true);
+$isManager = $userRole === 'manager' || str_contains($userRole, 'manager');
+$isManagerOrAdmin = $isAdmin || $isManager;
 
-/*
- * ==========================================================
- * ROLE DETECTION
- * ==========================================================
- */
+$stats = Dashboard::getStatistics($userId, $userRole, $departmentId);
+$activity = Dashboard::getRecentActivity($userId, 100, $userRole, $departmentId);
+$activityShown = 5;
+$approvals = Dashboard::getPendingApprovals($userId, $userRole, $departmentId, 5);
+$storage = Dashboard::getStorageUsage($userId);
 
-$isAdmin = in_array(
-    $userRole,
-    [
-        'admin',
-        'administrator'
-    ],
-    true
-);
-
-
-$isManager = (
-    $userRole === 'manager'
-    || str_contains($userRole, 'manager')
-);
-
-$isManagerOrAdmin =
-    $isAdmin ||
-    $isManager;
-
-
-/*
- * ==========================================================
- * DASHBOARD STATISTICS
- * ==========================================================
- */
-
-$stats = Dashboard::getStatistics(
-    $userId,
-    $userRole,
-    $departmentId
-);
-
-
-/*
- * ==========================================================
- * RECENT ACTIVITY
- * ==========================================================
- */
-
-$activity = Dashboard::getRecentActivity(
-    $userId,
-    10,
-    $userRole,
-    $departmentId
-);
-
-
-/*
- * ==========================================================
- * PENDING APPROVALS
- * ==========================================================
- */
-
-$approvals = Dashboard::getPendingApprovals(
-    $userId,
-    $userRole,
-    $departmentId,
-    5
-);
-
-
-/*
- * ==========================================================
- * DEFAULT DATA
- * ==========================================================
- */
-
-$departments  = [];
-$statusChart  = [];
+$departmentMonthly = ['labels' => [], 'series' => []];
+$statusChart = [];
 $monthlyUploads = [];
-$documents    = [];
-$uploaders    = [];
+$recentDocuments = [];
+$uploaders = [];
 
-
-/*
- * ==========================================================
- * MANAGER / ADMIN DATA
- * ==========================================================
- */
-
-if($isManagerOrAdmin){
-
-    /*
-     * Department chart.
-     */
-
-    $departments = Dashboard::getDepartmentActivity(
-        $userRole,
-        $departmentId
-    );
-
-
-    /*
-     * Status chart.
-     */
-
-    $statusChart = Dashboard::getDocumentStatusChart(
-        $userRole,
-        $departmentId
-    );
-
-
-    /*
-     * Monthly uploads.
-     */
-
-    $monthlyUploads = Dashboard::getMonthlyUploads(
-        $userRole,
-        $departmentId
-    );
-
-
-    /*
-     * Recent documents.
-     *
-     * IMPORTANT:
-     * Correct argument order:
-     *
-     * userId,
-     * role,
-     * departmentId,
-     * limit
-     */
-
-    $documents = Dashboard::getRecentDocuments(
-        $userId,
-        $userRole,
-        $departmentId,
-        10
-    );
-
-
-    /*
-     * Top uploaders.
-     */
-
-    $uploaders = Dashboard::getTopUploaders(
-        $userRole,
-        $departmentId
-    );
-
+if ($isManagerOrAdmin) {
+    $departmentMonthly = Dashboard::getMonthlyDocumentsByDepartment($userRole, $departmentId, 12);
+    // Same numbers as the cards (and the Documents page list).
+    $statusChart = [
+        ['status' => 'Approved', 'total' => (int)$stats['approved_documents']],
+        ['status' => 'Pending', 'total' => (int)$stats['pending_documents']],
+        ['status' => 'Rejected', 'total' => (int)$stats['rejected_documents']]
+    ];
+    $monthlyUploads = Dashboard::getMonthlyUploads($userRole, $departmentId);
+    $recentDocuments = Dashboard::getRecentDocuments($userId, $userRole, $departmentId, 10);
+    $uploaders = Dashboard::getTopUploaders($userRole, $departmentId);
 }
 
-
-/*
- * ==========================================================
- * NOTIFICATIONS
- * ==========================================================
- */
-
-$notifications = Dashboard::getUnreadNotifications(
-    $userId
-);
-
-
-/*
- * ==========================================================
- * STORAGE
- * ==========================================================
- */
-
-$storage = Dashboard::getStorageUsage(
-    $userId
-);
-
-
-/*
- * ==========================================================
- * PAGE INCLUDES
- * ==========================================================
- */
-
-include "includes/header.php";
-
-include "includes/sidebar.php";
-
-include "includes/navbar.php";
-
+include 'includes/header.php';
+include 'includes/sidebar.php';
+include 'includes/navbar.php';
 ?>
-
-
-<!-- ==========================================================
-     WELCOME
-========================================================== -->
-
-<div class="welcome">
-
-    <h1>
-        Dashboard
-    </h1>
-
-    <p>
-
-        Welcome back,
-
-        <strong>
-
-            <?= htmlspecialchars(
-                trim(
-                    ($user['first_name'] ?? '') .
-                    ' ' .
-                    ($user['last_name'] ?? '')
-                )
-            ) ?>
-
-        </strong>
-
-    </p>
-
-</div>
-
-
-<!-- ==========================================================
-     STATISTICS CARDS
-========================================================== -->
-
-<div class="cards">
-
-
-<?php if($isManagerOrAdmin){ ?>
-
-
-    <!-- TOTAL DOCUMENTS -->
-
-    <div class="card blue">
-
-        <i class="fas fa-folder"></i>
-
-        <h2>
-            <?= (int)$stats['total_documents'] ?>
-        </h2>
-
-        <p>
-
-            <?= $isAdmin
-                ? 'Total Documents'
-                : 'Department Documents'
-            ?>
-
-        </p>
-
-    </div>
-
-
-    <!-- APPROVED -->
-
-    <div class="card green">
-
-        <i class="fas fa-check-circle"></i>
-
-        <h2>
-            <?= (int)$stats['approved_documents'] ?>
-        </h2>
-
-        <p>
-            Approved Documents
-        </p>
-
-    </div>
-
-
-    <!-- PENDING -->
-
-    <div class="card orange">
-
-        <i class="fas fa-clock"></i>
-
-        <h2>
-            <?= (int)$stats['pending_documents'] ?>
-        </h2>
-
-        <p>
-            Pending Approval
-        </p>
-
-    </div>
-
-
-    <!-- REJECTED -->
-
-    <div class="card red">
-
-        <i class="fas fa-times-circle"></i>
-
-        <h2>
-            <?= (int)$stats['rejected_documents'] ?>
-        </h2>
-
-        <p>
-            Rejected Documents
-        </p>
-
-    </div>
-
-
-    <!-- SHARED -->
-
-    <div class="card purple">
-
-        <i class="fas fa-share-alt"></i>
-
-        <h2>
-            <?= (int)$stats['shared_documents'] ?>
-        </h2>
-
-        <p>
-            <?= $isAdmin
-                ? 'Shared Documents'
-                : 'Department Shared'
-            ?>
-        </p>
-
-    </div>
-
-
-    <!-- USERS -->
-
-    <div class="card cyan">
-
-        <i class="fas fa-users"></i>
-
-        <h2>
-            <?= (int)$stats['users'] ?>
-        </h2>
-
-        <p>
-
-            <?= $isAdmin
-                ? 'Active Users'
-                : 'Department Users'
-            ?>
-
-        </p>
-
-    </div>
-
-
-    <!-- DEPARTMENTS -->
-
-    <div class="card dark">
-
-        <i class="fas fa-building"></i>
-
-        <h2>
-            <?= (int)$stats['departments'] ?>
-        </h2>
-
-        <p>
-
-            <?= $isAdmin
-                ? 'Departments'
-                : 'My Department'
-            ?>
-
-        </p>
-
-    </div>
-
-
-<?php } else { ?>
-
-
-    <!-- MY DOCUMENTS -->
-
-    <div class="card blue">
-
-        <i class="fas fa-folder"></i>
-
-        <h2>
-            <?= (int)$stats['total_documents'] ?>
-        </h2>
-
-        <p>
-            My Documents
-        </p>
-
-    </div>
-
-
-    <!-- APPROVED -->
-
-    <div class="card green">
-
-        <i class="fas fa-check-circle"></i>
-
-        <h2>
-            <?= (int)$stats['approved_documents'] ?>
-        </h2>
-
-        <p>
-            Approved by Me
-        </p>
-
-    </div>
-
-
-    <!-- PENDING -->
-
-    <div class="card orange">
-
-        <i class="fas fa-clock"></i>
-
-        <h2>
-            <?= (int)$stats['pending_documents'] ?>
-        </h2>
-
-        <p>
-            My Pending Documents
-        </p>
-
-    </div>
-
-
-    <!-- REJECTED -->
-
-    <div class="card red">
-
-        <i class="fas fa-times-circle"></i>
-
-        <h2>
-            <?= (int)$stats['rejected_documents'] ?>
-        </h2>
-
-        <p>
-            Rejected by Me
-        </p>
-
-    </div>
-
-
-    <!-- SHARED BY ME -->
-
-    <div class="card purple">
-
-        <i class="fas fa-share-alt"></i>
-
-        <h2>
-            <?= (int)$stats['shared_documents'] ?>
-        </h2>
-
-        <p>
-            Shared by Me
-        </p>
-
-    </div>
-
-
-    <!-- SHARED WITH ME -->
-
-    <div class="card cyan">
-
-        <i class="fas fa-inbox"></i>
-
-        <h2>
-            <?= (int)$stats['received_documents'] ?>
-        </h2>
-
-        <p>
-            Shared With Me
-        </p>
-
-    </div>
-
-
-<?php } ?>
-
-
-    <!-- NOTIFICATIONS -->
-<!-- NOTIFICATIONS -->
-
-<a href="/Communication/notifications.php" class="card yellow">
-
-    <i class="fas fa-bell"></i>
-
-    <h2>
-        <?= (int)$stats['notifications'] ?>
-    </h2>
-
-    <p>
-        Unread Notifications
-    </p>
-
-</a>
-
-
-    <!-- STORAGE -->
-
-    <div class="card dark">
-
-        <i class="fas fa-database"></i>
-
-        <h2>
-            <?= htmlspecialchars($storage) ?>
-        </h2>
-
-        <p>
-            My Storage
-        </p>
-
-    </div>
-
-
-</div>
-
-
-<?php if($isManagerOrAdmin){ ?>
-
-
-<!-- ==========================================================
-     MANAGER / ADMIN CHARTS
-========================================================== -->
-
-<div class="charts">
-
-
-    <!-- DEPARTMENT -->
-
-    <div class="chart-card">
-
-        <h3>
-
-            <?= $isAdmin
-                ? 'Documents By Department'
-                : 'Documents In My Department'
-            ?>
-
-        </h3>
-
-        <canvas id="departmentChart"></canvas>
-
-    </div>
-
-
-    <!-- STATUS -->
-
-    <div class="chart-card">
-
-        <h3>
-            Document Status
-        </h3>
-
-        <canvas id="statusChart"></canvas>
-
-    </div>
-
-
-    <!-- MONTHLY -->
-
-    <div class="chart-card">
-
-        <h3>
-
-            <?= $isAdmin
-                ? 'Monthly Uploads'
-                : 'Monthly Uploads - My Department'
-            ?>
-
-        </h3>
-
-        <canvas id="uploadChart"></canvas>
-
-    </div>
-
-
-</div>
-
-
-<!-- ==========================================================
-     RECENT DOCUMENTS
-========================================================== -->
-
-<div class="table-card">
-
-    <h3>
-
-        <?= $isAdmin
-            ? 'Recent Documents'
-            : 'Recent Documents - My Department'
-        ?>
-
-    </h3>
-
-
-    <table>
-
-        <thead>
-
-            <tr>
-
-                <th>Document</th>
-
-                <th>Department</th>
-
-                <th>Uploaded By</th>
-
-                <th>Status</th>
-
-                <th>Date</th>
-
-            </tr>
-
-        </thead>
-
-
-        <tbody>
-
-
-        <?php if(empty($documents)){ ?>
-
-            <tr>
-
-                <td
-                    colspan="5"
-                    style="text-align:center;padding:30px;"
-                >
-
-                    No recent documents found.
-
-                </td>
-
-            </tr>
-
-        <?php } ?>
-
-
-        <?php foreach($documents as $doc){ ?>
-
-    <?php
-
-    $docStatus = strtolower(
-        trim(
-            (string)(
-                $doc['status'] ?? ''
-            )
-        )
-    );
-
-    /*
-     * Documents with an empty/NULL status are considered pending.
-     */
-    if ($docStatus === '') {
-        $docStatus = 'pending';
-    }
-
-    ?>
-
-    <tr>
-
-        <td>
-            <?= htmlspecialchars(
-                $doc['title'] ?? 'Untitled'
-            ) ?>
-        </td>
-
-        <td>
-            <?= htmlspecialchars(
-                $doc['department'] ?? '-'
-            ) ?>
-        </td>
-
-        <td>
-            <?= htmlspecialchars(
-                trim(
-                    (string)(
-                        $doc['uploaded_by'] ?? '-'
-                    )
-                )
-            ) ?>
-        </td>
-
-        <td>
-
-            <span
-                class="badge <?= htmlspecialchars(
-                    $docStatus,
-                    ENT_QUOTES
-                ) ?>"
-            >
-
-                <?= htmlspecialchars(
-                    ucfirst($docStatus)
-                ) ?>
-
-            </span>
-
-        </td>
-
-        <td>
-
-            <?php
-
-            $createdAt =
-                $doc['created_at'] ?? null;
-
-            echo $createdAt
-                ? date(
-                    "d M Y",
-                    strtotime($createdAt)
-                )
-                : '-';
-
-            ?>
-
-        </td>
-
-    </tr>
-
-<?php } ?>
-
-
-        </tbody>
-
-    </table>
-
-</div>
-
-
-<!-- ==========================================================
-     BOTTOM PANELS
-========================================================== -->
-
-<div class="dashboard-grid">
-
-
-    <!-- RECENT ACTIVITY -->
-
-    <div class="table-card">
-
-        <h3>
-            Recent Activity
-        </h3>
-
-
-        <?php if(empty($activity)){ ?>
-
-            <p>
-                No recent activity.
-            </p>
-
-        <?php } ?>
-
-
-        <?php foreach($activity as $item){ ?>
-
-            <div class="activity-item">
-
-                <strong>
-
-                    <?= htmlspecialchars(
-                        $item['user_name'] ?? 'User'
-                    ) ?>
-
-                </strong>
-
-
-                <p>
-
-                    <?= htmlspecialchars(
-                        $item['action'] ?? ''
-                    ) ?>
-
-                    <br>
-
-                    <small>
-
-                        <?= !empty($item['created_at'])
-                            ? date(
-                                "d M Y H:i",
-                                strtotime(
-                                    $item['created_at']
-                                )
-                            )
-                            : '-'
-                        ?>
-
-                    </small>
-
-                </p>
-
+<link rel="stylesheet" href="assets/css/dashboard.css?v=2">
+<div class="dashboard-page">
+    <section class="welcome dashboard-hero">
+        <div>
+            <span class="eyebrow">Overview</span>
+            <h1>Dashboard</h1>
+            <p>Welcome back, <strong><?= htmlspecialchars(trim(($user['first_name'] ?? '') . ' ' . ($user['last_name'] ?? ''))) ?></strong>. Here is your workspace at a glance.</p>
+        </div>
+        <div class="hero-actions">
+            <a href="documents.php" class="dashboard-btn secondary"><i class="fas fa-folder-open"></i> Documents</a>
+            <a href="upload.php" class="dashboard-btn primary"><i class="fas fa-plus"></i> Upload document</a>
+        </div>
+    </section>
+
+    <section class="cards" aria-label="Dashboard statistics">
+        <?php if ($isAdmin): ?>
+            <?php $cards = [
+                ['blue','fa-folder','Total Documents',$stats['total_documents']],
+                ['green','fa-check-circle','Approved Documents',$stats['approved_documents']],
+                ['orange','fa-clock','Pending Approval',$stats['pending_documents']],
+                ['red','fa-times-circle','Rejected Documents',$stats['rejected_documents']],
+                ['purple','fa-share-alt','Shared Documents',$stats['shared_documents']],
+                ['cyan','fa-users','Active Users',$stats['users']],
+                ['dark','fa-building','Departments',$stats['departments']]
+            ]; ?>
+        <?php elseif ($isManager): ?>
+            <?php $cards = [
+                ['blue','fa-folder','Department Documents',$stats['total_documents']],
+                ['green','fa-check-circle','Department Approved',$stats['approved_documents']],
+                ['orange','fa-clock','Department Pending',$stats['pending_documents']],
+                ['red','fa-times-circle','Department Rejected',$stats['rejected_documents']],
+                ['purple','fa-share-alt','Department Shared',$stats['shared_documents']],
+                ['cyan','fa-users','Department Users',$stats['users']]
+            ]; ?>
+        <?php else: ?>
+            <?php $cards = [
+                ['blue','fa-folder','My Documents',$stats['total_documents']],
+                ['green','fa-check-circle','Approved',$stats['approved_documents']],
+                ['orange','fa-clock','My Pending',$stats['pending_documents']],
+                ['red','fa-times-circle','Rejected',$stats['rejected_documents']],
+                ['purple','fa-share-alt','Shared',$stats['shared_documents']],
+                ['cyan','fa-inbox','Received',$stats['received_documents']]
+            ]; ?>
+        <?php endif; ?>
+
+        <?php foreach ($cards as $card): ?>
+            <div class="card <?= htmlspecialchars($card[0]) ?>" data-dashboard-stat="<?= htmlspecialchars(strtolower(str_replace(' ', '-', $card[2]))) ?>">
+                <span class="card-icon"><i class="fas <?= htmlspecialchars($card[1]) ?>"></i></span>
+                <div class="card-copy"><p><?= htmlspecialchars($card[2]) ?></p><h2><?= (int)$card[3] ?></h2></div>
             </div>
+        <?php endforeach; ?>
 
-        <?php } ?>
+        <a href="notifications.php" class="card yellow card-link" data-dashboard-stat="unread-notifications">
+            <span class="card-icon"><i class="fas fa-bell"></i></span>
+            <div class="card-copy"><p>Unread Notifications</p><h2><?= (int)$stats['notifications'] ?></h2></div>
+            <i class="fas fa-arrow-right card-arrow"></i>
+        </a>
+        <div class="card dark" data-dashboard-storage>
+            <span class="card-icon"><i class="fas fa-database"></i></span>
+            <div class="card-copy"><p>My Storage</p><h2 class="storage-value"><?= htmlspecialchars($storage) ?></h2></div>
+        </div>
+    </section>
 
-
-    </div>
-
-
-    <!-- PENDING APPROVALS -->
-
-    <div class="table-card">
-
-        <h3>
-
-            <?= $isAdmin
-                ? 'Pending Approvals'
-                : 'Pending Approvals - My Department'
-            ?>
-
-        </h3>
-
-
-        <?php if(empty($approvals)){ ?>
-
-            <p>
-                No pending approvals.
-            </p>
-
-        <?php } ?>
-
-
-        <?php foreach($approvals as $approval){ ?>
-
-            <div class="approval-item">
-
-                <strong>
-
-                    <?= htmlspecialchars(
-                        $approval['title'] ?? 'Untitled'
-                    ) ?>
-
-                </strong>
-
-
-                <p>
-
-                    <?= htmlspecialchars(
-                        $approval['department'] ?? '-'
-                    ) ?>
-
-                    <br>
-
-                    <small>
-
-                        Uploaded by:
-
-                        <?= htmlspecialchars(
-                            $approval['uploaded_by'] ?? '-'
-                        ) ?>
-
-                    </small>
-
-                </p>
-
+    <?php if ($isManagerOrAdmin): ?>
+        <section class="dashboard-section">
+            <div class="section-heading"><div><span class="eyebrow">Insights</span><h2>Document overview</h2></div></div>
+            <div class="charts">
+                <div class="chart-card"><div class="panel-title"><span><i class="fas fa-building"></i></span><div><h3><?= $isAdmin ? 'Documents per Month by Department' : 'Documents In My Department' ?></h3><p>Number of documents per month, last 12 months</p></div></div><div class="chart-wrap"><canvas id="departmentChart"></canvas></div></div>
+                <div class="chart-card"><div class="panel-title"><span><i class="fas fa-chart-pie"></i></span><div><h3>Document Status</h3><p>Current workflow status</p></div></div><div class="chart-wrap"><canvas id="statusChart"></canvas></div></div>
+                <div class="chart-card"><div class="panel-title"><span><i class="fas fa-chart-line"></i></span><div><h3>Monthly Uploads</h3><p><?= $isAdmin ? 'All departments, last 12 months' : 'Last 12 months' ?></p></div></div><div class="chart-wrap"><canvas id="uploadChart"></canvas></div></div>
             </div>
+        </section>
 
-        <?php } ?>
+        <section class="table-card recent-documents">
+            <div class="section-heading"><div><span class="eyebrow">Latest files</span><h2><?= $isAdmin ? 'Recent Documents' : 'Recent Department Documents' ?></h2></div><a href="documents.php" class="text-link">View all <i class="fas fa-arrow-right"></i></a></div>
+            <div class="table-responsive"><table><thead><tr><th>Document</th><th>Department</th><th>Uploaded By</th><th>Status</th><th>Date</th></tr></thead><tbody>
+                <?php if (empty($recentDocuments)): ?><tr><td colspan="5"><div class="empty-state compact"><i class="fas fa-folder-open"></i><span>No recent documents found.</span></div></td></tr><?php endif; ?>
+                <?php foreach ($recentDocuments as $doc): ?>
+                    <tr><td><div class="document-name"><span class="file-icon"><i class="fas fa-file-alt"></i></span><strong><?= htmlspecialchars($doc['title'] ?? 'Untitled') ?></strong></div></td><td><?= htmlspecialchars($doc['department'] ?? '-') ?></td><td><?= htmlspecialchars($doc['uploaded_by'] ?? '-') ?></td><td><span class="badge <?= htmlspecialchars($doc['status'] ?? 'pending') ?>"><?= htmlspecialchars(ucfirst($doc['status'] ?? 'pending')) ?></span></td><td class="muted"><?= !empty($doc['created_at']) ? date('d M Y', strtotime($doc['created_at'])) : '-' ?></td></tr>
+                <?php endforeach; ?>
+            </tbody></table></div>
+        </section>
+    <?php endif; ?>
 
+    <section class="dashboard-grid <?= $isManagerOrAdmin ? 'three-column' : 'two-column' ?>">
+        <div class="table-card panel-card">
+            <div class="section-heading"><div><span class="eyebrow">Timeline</span><h2>Recent Activity</h2></div></div>
+            <?php if (empty($activity)): ?><div class="empty-state"><i class="fas fa-history"></i><span>No recent activity.</span></div><?php endif; ?>
+            <div class="activity-list" id="activityList"><?php foreach ($activity as $activityIndex => $item): ?><div class="activity-item<?= $activityIndex >= $activityShown ? ' activity-extra' : '' ?>"<?= $activityIndex >= $activityShown ? ' hidden' : '' ?>><span class="activity-dot"><i class="fas fa-bolt"></i></span><div><strong><?= htmlspecialchars($item['user_name'] ?? 'User') ?></strong><p><?= htmlspecialchars($item['action'] ?? '') ?></p><small><?= !empty($item['created_at']) ? date('d M Y H:i', strtotime($item['created_at'])) : '-' ?></small></div></div><?php endforeach; ?></div>
+            <?php if (count($activity) > $activityShown): ?>
+                <button type="button" class="activity-toggle" id="activityToggle" aria-expanded="false" aria-controls="activityList"
+                        data-more="Show all <?= count($activity) ?> activities" data-less="Show less">
+                    <i class="fas fa-chevron-down"></i> <span>Show all <?= count($activity) ?> activities</span>
+                </button>
+            <?php endif; ?>
+        </div>
 
-    </div>
+        <div class="table-card panel-card">
+            <div class="section-heading"><div><span class="eyebrow">Attention</span><h2><?= $isAdmin ? 'Pending Approvals' : ($isManager ? 'Department Pending' : 'My Pending Documents') ?></h2></div><?php if ($isManagerOrAdmin): ?><a href="approvals.php" class="text-link">View all <i class="fas fa-arrow-right"></i></a><?php endif; ?></div>
+            <?php if (empty($approvals)): ?><div class="empty-state"><i class="fas fa-check-circle"></i><span>No pending documents.</span></div><?php endif; ?>
+            <?php foreach ($approvals as $approval): ?><div class="approval-item"><div class="approval-copy"><span class="approval-icon"><i class="fas fa-file-signature"></i></span><div><strong><?= htmlspecialchars($approval['title'] ?? 'Untitled') ?></strong><p><?= htmlspecialchars($approval['department'] ?? '-') ?></p><small><?= htmlspecialchars($approval['uploaded_by'] ?? '-') ?></small></div></div><span class="mini-badge">Pending</span></div><?php endforeach; ?>
+        </div>
 
-
-    <!-- TOP UPLOADERS -->
-
-    <div class="table-card">
-
-        <h3>
-
-            <?= $isAdmin
-                ? 'Top Uploaders'
-                : 'Top Uploaders - My Department'
-            ?>
-
-        </h3>
-
-
-        <?php if(empty($uploaders)){ ?>
-
-            <p>
-                No upload activity found.
-            </p>
-
-        <?php } ?>
-
-
-        <?php foreach($uploaders as $person){ ?>
-
-            <p>
-
-                <i class="fas fa-user"></i>
-
-                <?= htmlspecialchars(
-                    $person['name'] ?? 'User'
-                ) ?>
-
-                <strong>
-
-                    (
-                    <?= (int)(
-                        $person['total'] ?? 0
-                    ) ?>
-                    )
-
-                </strong>
-
-            </p>
-
-        <?php } ?>
-
-
-    </div>
-
-
+        <?php if ($isManagerOrAdmin): ?>
+            <div class="table-card panel-card"><div class="section-heading"><div><span class="eyebrow">Contributors</span><h2>Top Uploaders</h2></div></div><?php if (empty($uploaders)): ?><div class="empty-state"><i class="fas fa-users"></i><span>No upload activity found.</span></div><?php endif; ?><div class="uploader-list"><?php foreach ($uploaders as $person): $name=trim((string)($person['name'] ?? 'User')); ?><div class="uploader-item"><span class="avatar"><?= htmlspecialchars(strtoupper(substr($name,0,1))) ?></span><strong><?= htmlspecialchars($name) ?></strong><span class="count"><?= (int)($person['total'] ?? 0) ?></span></div><?php endforeach; ?></div></div>
+        <?php endif; ?>
+    </section>
 </div>
 
-
-<?php } else { ?>
-
-
-<!-- ==========================================================
-     REGULAR USER PANELS
-========================================================== -->
-
-<div class="dashboard-grid">
-
-
-    <!-- RECENT ACTIVITY -->
-
-    <div class="table-card">
-
-        <h3>
-            Recent Activity
-        </h3>
-
-
-        <?php if(empty($activity)){ ?>
-
-            <p>
-                No recent activity.
-            </p>
-
-        <?php } ?>
-
-
-        <?php foreach($activity as $item){ ?>
-
-            <div class="activity-item">
-
-                <strong>
-
-                    <?= htmlspecialchars(
-                        $item['user_name'] ?? 'You'
-                    ) ?>
-
-                </strong>
-
-
-                <p>
-
-                    <?= htmlspecialchars(
-                        $item['action'] ?? ''
-                    ) ?>
-
-                    <br>
-
-                    <small>
-
-                        <?= !empty($item['created_at'])
-                            ? date(
-                                "d M Y H:i",
-                                strtotime(
-                                    $item['created_at']
-                                )
-                            )
-                            : '-'
-                        ?>
-
-                    </small>
-
-                </p>
-
-            </div>
-
-        <?php } ?>
-
-
-    </div>
-
-
-    <!-- MY PENDING -->
-
-    <div class="table-card">
-
-        <h3>
-            My Pending Documents
-        </h3>
-
-
-        <?php if(empty($approvals)){ ?>
-
-            <p>
-                You have no pending documents.
-            </p>
-
-        <?php } ?>
-
-
-        <?php foreach($approvals as $approval){ ?>
-
-            <div class="approval-item">
-
-                <strong>
-
-                    <?= htmlspecialchars(
-                        $approval['title'] ?? 'Untitled'
-                    ) ?>
-
-                </strong>
-
-
-                <p>
-
-                    <?= htmlspecialchars(
-                        $approval['department'] ?? '-'
-                    ) ?>
-
-                    <br>
-
-                    <small>
-
-                        Status:
-
-                        <?= htmlspecialchars(
-                            ucfirst(
-                                $approval['status'] ?? 'pending'
-                            )
-                        ) ?>
-
-                    </small>
-
-                </p>
-
-            </div>
-
-        <?php } ?>
-
-
-    </div>
-
-
-</div>
-
-
-<?php } ?>
-
-
-<?php if($isManagerOrAdmin){ ?>
-
-
-<!-- ==========================================================
-     CHART.JS
-========================================================== -->
-
-<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
-
-
+<?php if ($isManagerOrAdmin): ?>
 <script>
-
-window.dashboardChartData = {
-
-    departmentLabels:
-        <?= json_encode(
-            array_values(
-                array_column(
-                    $departments,
-                    'name'
-                )
-            ),
-            JSON_HEX_TAG |
-            JSON_HEX_APOS |
-            JSON_HEX_AMP |
-            JSON_HEX_QUOT
-        ) ?>,
-
-    departmentValues:
-        <?= json_encode(
-            array_map(
-                'intval',
-                array_column(
-                    $departments,
-                    'total'
-                )
-            )
-        ) ?>,
-
-    statusLabels:
-        <?= json_encode(
-            array_values(
-                array_column(
-                    $statusChart,
-                    'status'
-                )
-            ),
-            JSON_HEX_TAG |
-            JSON_HEX_APOS |
-            JSON_HEX_AMP |
-            JSON_HEX_QUOT
-        ) ?>,
-
-    statusValues:
-        <?= json_encode(
-            array_map(
-                'intval',
-                array_column(
-                    $statusChart,
-                    'total'
-                )
-            )
-        ) ?>,
-
-    uploadLabels:
-        <?= json_encode(
-            array_values(
-                array_column(
-                    $monthlyUploads,
-                    'month'
-                )
-            ),
-            JSON_HEX_TAG |
-            JSON_HEX_APOS |
-            JSON_HEX_AMP |
-            JSON_HEX_QUOT
-        ) ?>,
-
-    uploadValues:
-        <?= json_encode(
-            array_map(
-                'intval',
-                array_column(
-                    $monthlyUploads,
-                    'total'
-                )
-            )
-        ) ?>
-
-};
-
+window.dashboardChartData = <?= json_encode([
+    'departmentMonthLabels' => $departmentMonthly['labels'],
+    'departmentSeries' => $departmentMonthly['series'],
+    'statusLabels' => array_values(array_column($statusChart, 'status')),
+    'statusValues' => array_map('intval', array_column($statusChart, 'total')),
+    'uploadLabels' => array_values(array_column($monthlyUploads, 'month')),
+    'uploadValues' => array_map('intval', array_column($monthlyUploads, 'total'))
+], JSON_HEX_TAG|JSON_HEX_APOS|JSON_HEX_AMP|JSON_HEX_QUOT) ?>;
 </script>
-
-
-<script src="assets/js/dashboard.js"></script>
-
-
-<?php } ?>
-
-
-<?php
-
-include "includes/footer.php";
-
-?>
+<?php endif; ?>
+<script src="assets/js/dashboard.js?v=3"></script>
+<?php include 'includes/footer.php'; ?>

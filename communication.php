@@ -1,886 +1,135 @@
-
 <?php
+/*
+|--------------------------------------------------------------------------
+| Work Chat
+|--------------------------------------------------------------------------
+|
+| Two-person chats, groups and department channels. The page is filled and
+| kept up to date by assets/js/chat.js through api/chat/.
+|
+|   communication.php?c=ID      open a conversation
+|   communication.php?user=ID   open the chat with a person
+|
+*/
 
 require_once "includes/config.php";
 require_once "includes/auth.php";
+require_once "includes/Chat.php";
+
 Auth::protect();
+
+Chat::ensureSchema();
+
 $user = Auth::getCurrentUser();
-/*
-|--------------------------------------------------------------------------
-| Load Users For Communication
-|--------------------------------------------------------------------------
-*/
 
-/*
-|--------------------------------------------------------------------------
-| Load Users For Communication
-|--------------------------------------------------------------------------
-|
-| Users with recent conversations appear first.
-|
-| Sorting:
-|
-|   1. Users who have messages come first.
-|   2. Most recently active conversation comes first.
-|   3. If timestamps are identical, newest message ID wins.
-|   4. Users with no conversation go to the bottom.
-|
-*/
-
-$users = fetchAll(
-"
-SELECT
-
-    u.id,
-    u.first_name,
-    u.last_name,
-    u.email,
-
-    /*
-     * Latest message text
-     */
-
-    (
-        SELECT m.message
-
-        FROM messages m
-
-        INNER JOIN conversations cx
-            ON cx.id = m.conversation_id
-
-        WHERE
-            (
-                cx.user_one = ?
-                AND cx.user_two = u.id
-            )
-            OR
-            (
-                cx.user_two = ?
-                AND cx.user_one = u.id
-            )
-
-        ORDER BY
-            m.created_at DESC,
-            m.id DESC
-
-        LIMIT 1
-
-    ) AS last_message,
-
-
-    /*
-     * Latest message timestamp
-     */
-
-    (
-        SELECT m.created_at
-
-        FROM messages m
-
-        INNER JOIN conversations cx
-            ON cx.id = m.conversation_id
-
-        WHERE
-            (
-                cx.user_one = ?
-                AND cx.user_two = u.id
-            )
-            OR
-            (
-                cx.user_two = ?
-                AND cx.user_one = u.id
-            )
-
-        ORDER BY
-            m.created_at DESC,
-            m.id DESC
-
-        LIMIT 1
-
-    ) AS last_message_at,
-
-
-    /*
-     * Latest message ID.
-     *
-     * This gives us a reliable tie-breaker
-     * when two messages have the same timestamp.
-     */
-
-    (
-        SELECT m.id
-
-        FROM messages m
-
-        INNER JOIN conversations cx
-            ON cx.id = m.conversation_id
-
-        WHERE
-            (
-                cx.user_one = ?
-                AND cx.user_two = u.id
-            )
-            OR
-            (
-                cx.user_two = ?
-                AND cx.user_one = u.id
-            )
-
-        ORDER BY
-            m.created_at DESC,
-            m.id DESC
-
-        LIMIT 1
-
-    ) AS last_message_id,
-
-
-    /*
-     * Count unread messages from this user.
-     */
-
-    (
-        SELECT COUNT(*)
-
-        FROM messages m
-
-        INNER JOIN conversations cx
-            ON cx.id = m.conversation_id
-
-        WHERE
-    (
-        (
-            cx.user_one = ?
-            AND cx.user_two = u.id
-        )
-        OR
-        (
-            cx.user_two = ?
-            AND cx.user_one = u.id
-        )
-    )
-
-    AND m.sender_id != ?
-
-    AND m.read_at IS NULL
-    ) AS unread_count
-
-
-FROM users u
-
-
-WHERE
-    u.id != ?
-    AND u.status = 'active'
-
-
-/*
-|--------------------------------------------------------------------------
-| MOST RECENT CONVERSATION FIRST
-|--------------------------------------------------------------------------
-*/
-
-ORDER BY
-
-    /*
-     * Users with no messages go to the bottom.
-     */
-
-    CASE
-        WHEN last_message_id IS NULL THEN 1
-        ELSE 0
-    END ASC,
-
-
-    /*
-     * Newest message first.
-     */
-
-    last_message_at DESC,
-
-
-    /*
-     * Final tie-breaker.
-     */
-
-    last_message_id DESC,
-
-
-    /*
-     * Alphabetical ordering for users
-     * who have never messaged.
-     */
-
-    u.first_name ASC,
-    u.last_name ASC
-",
-[
-    /* Latest message text */
-    $user['id'],
-    $user['id'],
-
-    /* Latest message timestamp */
-    $user['id'],
-    $user['id'],
-
-    /* Latest message ID */
-    $user['id'],
-    $user['id'],
-
-    /* Unread messages */
-    $user['id'],
-    $user['id'],
-    $user['id'],
-
-    /* Exclude current user */
-    $user['id']
-]
-);
-/*
-|--------------------------------------------------------------------------
-| Selected Chat User
-|--------------------------------------------------------------------------
-*/
-$selectedUser = isset($_GET['user'])
-    ? (int)$_GET['user']
-    : 0;
-
-/*
-|--------------------------------------------------------------------------
-| Selected User Details
-|--------------------------------------------------------------------------
-*/
-
-$currentChatUser = null;
-
-if ($selectedUser > 0) {
-
-    $currentChatUser = fetchRow(
-        "
-        SELECT
-            id,
-            CONCAT(first_name,' ',last_name) AS name,
-            email
-        FROM users
-        WHERE id=?
-        ",
-        [
-            $selectedUser
-        ]
-    );
-
-}
-
-/*
-|--------------------------------------------------------------------------
-| Find/Create Conversation
-|--------------------------------------------------------------------------
-*/
-
-$conversation = null;
-
-if ($selectedUser > 0) {
-
-    $conversation = fetchRow(
-        "
-        SELECT id
-        FROM conversations
-        WHERE
-            (user_one=? AND user_two=?)
-            OR
-            (user_one=? AND user_two=?)
-        LIMIT 1
-        ",
-        [
-            $user['id'],
-            $selectedUser,
-            $selectedUser,
-            $user['id']
-        ]
-    );
-
-    /*
-    |--------------------------------------------------------------------------
-    | Create conversation only after user is selected
-    |--------------------------------------------------------------------------
-    */
-
-    if (!$conversation) {
-
-        $result = insertData(
-            "conversations",
-            [
-                "user_one" => $user['id'],
-                "user_two" => $selectedUser
-            ]
-        );
-
-        if ($result['success']) {
-
-            $conversation = [
-                "id" => $result['insert_id']
-            ];
-
-        }
-
-    }
-
-}
-
-/*
-|--------------------------------------------------------------------------
-| Load Messages
-|--------------------------------------------------------------------------
-*/
-$messages=[];
-if(!empty($conversation['id'])){
-$messages = fetchAll(
-"
-SELECT
-m.id,
-m.sender_id,
-m.message,
-m.created_at,
-m.read_at,
-m.document_id,
-m.image_path,
-m.attachment_path,
-m.attachment_name,
-CONCAT(
-u.first_name,
-
-' ',
-
-u.last_name
-
-) AS sender,
-
-
-d.title,
-
-d.file_name,
-d.file_path
-
-
-FROM messages m
-
-
-LEFT JOIN users u
-
-ON u.id=m.sender_id
-
-
-LEFT JOIN documents d
-
-ON d.id=m.document_id
-
-
-WHERE m.conversation_id=?
-
-
-ORDER BY m.created_at ASC, m.id ASC
-
-
-",
-
-[
-$conversation['id']
-]
-
-);
-
-
-}
-
-
-
-
-/*
-|--------------------------------------------------------------------------
-| Approved Documents
-|--------------------------------------------------------------------------
-*/
-
-
-
-
+$start = [
+    'c' => (int) ($_GET['c'] ?? 0),
+    'user' => (int) ($_GET['user'] ?? 0),
+    'me' => (int) $user['id'],
+    'maxUploadMb' => (int) floor(SystemSettings::maxUploadBytes() / 1048576),
+    'reactions' => Chat::REACTIONS,
+];
 
 include "includes/header.php";
 include "includes/sidebar.php";
 include "includes/navbar.php";
-
 ?>
+<link rel="stylesheet" href="assets/css/chat.css?v=2">
 
+<div class="wc" id="workChat">
 
-<link rel="stylesheet" href="assets/css/communication.css">
-
-
-
-<div class="page-header">
-
-
-
-</div>
-
-
-
-<div class="communication-wrapper">
-
-
-
-<!-- ======================================================
-LEFT PANEL USERS
-======================================================= -->
-
-
-<div class="conversation-list">
-
-
-<div class="conversation-header">
-
-
-<h3>
-Users
-</h3>
-
-
-<input
-
-type="text"
-
-id="conversationSearch"
-
-placeholder="Search users..."
-
->
-
-
-</div>
-
-
-<div class="conversation-scroll">
-
-<?php foreach ($users as $chatUser): ?>
-
-    <div
-        class="conversation
-        <?= $chatUser['id'] == $selectedUser ? 'active' : '' ?>
-        <?= !empty($chatUser['unread_count']) ? 'has-unread' : '' ?>"
-        data-id="<?= (int)$chatUser['id'] ?>"
-    >
-
-        <div class="avatar general">
-
-            <?= strtoupper(
-                substr(
-                    $chatUser['first_name'],
-                    0,
-                    1
-                )
-            ) ?>
-
+    <!-- Conversation list -->
+    <aside class="wc-list" id="wcList">
+        <div class="wc-list-head">
+            <h2>Chats</h2>
+            <div class="wc-list-actions">
+                <button type="button" class="wc-icon" id="wcNewChat" title="New chat"><i class="fa fa-pen-to-square"></i></button>
+                <button type="button" class="wc-icon" id="wcNewGroup" title="New group"><i class="fa fa-users"></i></button>
+            </div>
         </div>
 
-
-        <div class="conversation-info">
-
-            <h4>
-
-                <?= htmlspecialchars(
-                    $chatUser['first_name'] . " " .
-                    $chatUser['last_name']
-                ) ?>
-
-            </h4>
-
-
-            <small class="conversation-preview">
-
-                <?php if (!empty($chatUser['last_message'])): ?>
-
-                    <?= htmlspecialchars(
-                        mb_strimwidth(
-                            $chatUser['last_message'],
-                            0,
-                            40,
-                            "..."
-                        )
-                    ) ?>
-
-                <?php else: ?>
-
-    Start conversation
-
-<?php endif; ?>
-
-            </small>
-
+        <div class="wc-search">
+            <i class="fa fa-search"></i>
+            <input type="search" id="wcSearch" placeholder="Search chats and messages" autocomplete="off">
         </div>
 
-
-        <?php if (!empty($chatUser['unread_count'])): ?>
-
-            <span
-                class="unread-dot"
-                title="<?= (int)$chatUser['unread_count'] ?> unread message(s)"
-            ></span>
-
-        <?php endif; ?>
-
-    </div>
-
-<?php endforeach; ?>
-
-</div>
-
-
-</div>
-
-<!-- ======================================================
-CHAT PANEL
-======================================================= -->
-
-
-<div class="chat-panel">
-
-
-<div class="chat-header">
-
-
-<div>
-
-<h3>
-<?= htmlspecialchars(
-    $currentChatUser['name'] ?? 'Select a User'
-) ?>
-</h3>
-
-<small>
-<?= $currentChatUser
-    ? 'Private Conversation'
-    : 'Choose a user from the list to open a conversation'
-?>
-</small>
-
-</div>
-<span class="online">
-● Active
-</span>
-</div>
-<div class="chat-body" id="chatBody">
-
-<?php if (!$selectedUser): ?>
-
-    <div class="empty-chat">
-        <p>Select a user from the list to open a conversation.</p>
-    </div>
-
-<?php elseif (empty($messages)): ?>
-
-    <div class="message received">
-        <p>No messages yet.</p>
-    </div>
-
-<?php endif; ?>
-
-<?php foreach($messages as $message): ?>
-<div class="message-row
-    <?= $message['sender_id'] == $user['id'] ? 'sent' : 'received' ?>
-    <?= (
-        $message['sender_id'] != $user['id']
-        && empty($message['read_at'])
-    ) ? 'unread-message' : '' ?>"
->
-
-
-<div class="message-header">
-
-<span class="sender">
-<?= htmlspecialchars($message['sender']) ?>
-</span>
-
-<span class="time">
-<?= date("d M Y H:i", strtotime($message['created_at'])) ?>
-</span>
-
-</div>
-
-
-<?php if (!empty($message['message'])): ?>
-<div class="message-text"><?= htmlspecialchars(trim($message['message']), ENT_QUOTES, 'UTF-8' ) ?></div><?php endif; ?>
-<?php if (!empty($message['attachment_path'])): ?>
-
-    <div class="message-document">
-
-        <a
-            href="<?= htmlspecialchars(
-                '/Communication/' . ltrim($message['attachment_path'], '/'),
-                ENT_QUOTES,
-                'UTF-8'
-            ) ?>"
-            target="_blank"
-            rel="noopener noreferrer"
-            class="document-link"
-        >
-
-            <span class="document-icon">
-                <i class="fa fa-file"></i>
-            </span>
-
-            <span class="document-name">
-                <?= htmlspecialchars(
-                    $message['attachment_name'] ?? 'Attached document',
-                    ENT_QUOTES,
-                    'UTF-8'
-                ) ?>
-            </span>
-
-            <span class="document-open">
-                <i class="fa fa-external-link"></i>
-            </span>
-
-        </a>
-
-    </div>
-
-<?php elseif (!empty($message['file_path'])): ?>
-
-    <div class="message-document">
-
-        <a
-            href="<?= htmlspecialchars(
-                '/Communication/' . ltrim($message['file_path'], '/'),
-                ENT_QUOTES,
-                'UTF-8'
-            ) ?>"
-            target="_blank"
-            rel="noopener noreferrer"
-            class="document-link"
-        >
-
-            <span class="document-icon">
-                <i class="fa fa-file"></i>
-            </span>
-
-            <span class="document-name">
-                <?= htmlspecialchars(
-                    $message['file_name']
-                    ?? $message['title']
-                    ?? 'Attached document',
-                    ENT_QUOTES,
-                    'UTF-8'
-                ) ?>
-            </span>
-
-            <span class="document-open">
-                <i class="fa fa-external-link"></i>
-            </span>
-
-        </a>
-
-    </div>
-
-<?php endif; ?>
-
-</div>
-<?php endforeach; ?>
-</div>
-<div class="chat-footer">
-
-    <!-- ======================================================
-         DOCUMENT ATTACHMENT PREVIEW
-    ======================================================= -->
-
-    <div
-        id="attachmentPreview"
-        class="attachment-preview"
-        style="display:none;"
-    >
-        <div class="attachment-preview-content">
-
-            <i class="fa fa-file"></i>
-
-            <span id="attachmentName"></span>
-
-            <button
-                type="button"
-                id="removeAttachment"
-                class="remove-attachment"
-                title="Remove attachment"
-            >
-                ×
-            </button>
-
+        <div class="wc-tabs" role="tablist">
+            <button type="button" class="active" data-filter="all">All</button>
+            <button type="button" data-filter="unread">Unread</button>
+            <button type="button" data-filter="groups">Groups</button>
         </div>
-    </div>
 
-
-    <!-- ======================================================
-         IMAGE ATTACHMENT PREVIEW
-    ======================================================= -->
-
-    <div
-        id="imagePreview"
-        class="attachment-preview"
-        style="display:none;"
-    >
-        <div class="attachment-preview-content">
-
-            <img
-                id="imagePreviewImage"
-                src=""
-                alt="Image preview"
-                style="
-                    width:120px;
-                    height:80px;
-                    object-fit:cover;
-                    border-radius:8px;
-                "
-            >
-
-            <span id="imagePreviewName"></span>
-
-            <button
-                type="button"
-                id="removeImage"
-                class="remove-attachment"
-                title="Remove image"
-            >
-                ×
-            </button>
-
+        <div class="wc-items" id="wcItems">
+            <div class="wc-empty">Loading…</div>
         </div>
-    </div>
+    </aside>
 
+    <!-- Open conversation -->
+    <section class="wc-main" id="wcMain">
+        <div class="wc-placeholder" id="wcPlaceholder">
+            <i class="fa fa-comments"></i>
+            <h3>Work Chat</h3>
+            <p>Choose a chat, or start a new one with a colleague or a group.</p>
+        </div>
 
-    <!-- ======================================================
-         DOCUMENT BUTTON
-    ======================================================= -->
+        <div class="wc-chat" id="wcChat" hidden>
+            <header class="wc-chat-head">
+                <button type="button" class="wc-icon wc-back" id="wcBack" title="Back"><i class="fa fa-arrow-left"></i></button>
+                <div class="wc-avatar" id="wcHeadAvatar"></div>
+                <div class="wc-head-text">
+                    <strong id="wcHeadName"></strong>
+                    <span id="wcHeadStatus"></span>
+                </div>
+                <div class="wc-head-actions">
+                    <button type="button" class="wc-icon" id="wcFindInChat" title="Search in this chat"><i class="fa fa-magnifying-glass"></i></button>
+                    <button type="button" class="wc-icon" id="wcInfo" title="Details"><i class="fa fa-circle-info"></i></button>
+                </div>
+            </header>
 
-    <!-- DOCUMENT FILE INPUT -->
+            <div class="wc-messages" id="wcMessages" aria-live="polite"></div>
 
-<input
-    type="file"
-    id="documentInput"
-    accept=".pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.txt,.csv,.zip"
-    style="display:none;"
->
+            <button type="button" class="wc-jump" id="wcJump" hidden><i class="fa fa-arrow-down"></i> New messages</button>
 
-<!-- DOCUMENT ATTACHMENT BUTTON -->
+            <div class="wc-reply-bar" id="wcReplyBar" hidden>
+                <div><strong id="wcReplyName"></strong><span id="wcReplyText"></span></div>
+                <button type="button" class="wc-icon" id="wcReplyCancel" title="Cancel"><i class="fa fa-xmark"></i></button>
+            </div>
 
-<button
-    type="button"
-    class="attach-btn"
-    id="attachDocumentBtn"
-    title="Attach document"
->
-    <i class="fa fa-paperclip"></i>
-</button>
+            <div class="wc-files" id="wcFilesBar" hidden></div>
 
+            <form class="wc-composer" id="wcComposer" autocomplete="off">
+                <button type="button" class="wc-icon" id="wcAttach" title="Attach files"><i class="fa fa-paperclip"></i></button>
+                <button type="button" class="wc-icon" id="wcShareDoc" title="Share a document from the system"><i class="fa fa-file-lines"></i></button>
+                <input type="file" id="wcFileInput" multiple hidden>
+                <button type="button" class="wc-icon" id="wcEmoji" title="Emoji" aria-haspopup="true" aria-expanded="false"><i class="fa fa-face-smile"></i></button>
+                <textarea id="wcInput" rows="1" maxlength="5000" placeholder="Type a message"></textarea>
+                <button type="submit" class="wc-send" id="wcSend" title="Send (Enter)"><i class="fa fa-paper-plane"></i></button>
+            </form>
+            <div class="wc-emoji-panel" id="wcEmojiPanel" hidden role="dialog" aria-label="Emoji">
+                <div class="wc-emoji-tabs" id="wcEmojiTabs"></div>
+                <input type="search" class="wc-emoji-search" id="wcEmojiSearch" placeholder="Search emoji" autocomplete="off">
+                <div class="wc-emoji-grid" id="wcEmojiGrid"></div>
+            </div>
+            <div class="wc-drop" id="wcDrop" hidden><i class="fa fa-cloud-arrow-up"></i> Drop files to send</div>
+        </div>
+    </section>
 
-    <!-- ======================================================
-         IMAGE INPUT
-    ======================================================= -->
-
-   <input
-    type="file"
-    id="imageInput"
-    accept="image/jpeg,image/png,image/gif,image/webp"
-    style="display:none;"
->
-
-<label
-    for="imageInput"
-    class="attach-btn"
-    id="attachImageBtn"
-    title="Send image"
->
-    <i class="fa fa-image"></i>
-</label>
-
-    <!-- ======================================================
-         IMAGE BUTTON
-    ======================================================= -->
-
-    <!--<button
-        type="button"
-        class="attach-btn"
-        id="attachImageBtn"
-        title="Send image"
-    >
-        <i class="fa fa-image"></i>
-    </button>
--->
-
-    <!-- ======================================================
-         MESSAGE INPUT
-    ======================================================= -->
-
-    <textarea
-        id="messageInput"
-        name="message"
-        placeholder="Write a message..."
-        rows="1"
-    ></textarea>
-
-
-    <!-- ======================================================
-         SEND BUTTON
-    ======================================================= -->
-
-    <button
-        type="button"
-        class="send-btn"
-        id="sendMessageBtn"
-        title="Send message"
-    >
-        <i class="fa fa-paper-plane"></i>
-    </button>
-
-</div>
-<script>
-
-const CHAT_USER_ID = <?= $selectedUser ?>;
-
-const CURRENT_USER_ID = <?= $user['id'] ?>;
-
-const CURRENT_CONVERSATION = <?= $conversation['id'] ?? 0 ?>;
-
-</script>
-
-<!-- Document Attachment Modal -->
-
-
-
-
-<script src="assets/js/communication.js"></script>
-
-<!-- ======================================================
-     FULL IMAGE VIEWER
-====================================================== -->
-
-<div id="imageViewer" class="image-viewer">
-
-    <button
-        type="button"
-        id="imageViewerClose"
-        class="image-viewer-close"
-        title="Close"
-    >
-        ×
-    </button>
-
-    <img
-        id="imageViewerImage"
-        src=""
-        alt="Full size image"
-    >
-
+    <!-- Details panel -->
+    <aside class="wc-panel" id="wcPanel" hidden>
+        <div class="wc-panel-head">
+            <strong>Details</strong>
+            <button type="button" class="wc-icon" id="wcPanelClose" title="Close"><i class="fa fa-xmark"></i></button>
+        </div>
+        <div class="wc-panel-body" id="wcPanelBody"></div>
+    </aside>
 </div>
 
+<div class="wc-viewer" id="wcViewer" hidden>
+    <button type="button" class="wc-viewer-close" id="wcViewerClose" title="Close">&times;</button>
+    <img id="wcViewerImage" alt="">
+</div>
 
-<?php
+<script>window.WORK_CHAT = <?= json_encode($start, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_UNESCAPED_UNICODE) ?>;</script>
+<script src="assets/js/chat.js?v=2"></script>
 
-include "includes/footer.php";
-
-?>
+<?php include "includes/footer.php"; ?>

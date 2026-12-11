@@ -1,6 +1,7 @@
 <?php
 
 require_once 'includes/config.php';
+require_once __DIR__ . '/includes/DocumentStatus.php';
 require_once 'includes/auth.php';
 
 Auth::protect();
@@ -26,12 +27,13 @@ $totalApproved = countRows("
 $totalPending = countRows("
     SELECT id
     FROM documents
-    WHERE status='pending'
+    WHERE COALESCE(is_deleted, 0) = 0
+      AND LOWER(TRIM(COALESCE(status, ''))) IN (" . DocumentStatus::pendingSqlList() . ")
 ");
 
 $totalShared = countRows("
     SELECT id
-    FROM document_sharing
+    FROM document_shares
 ");
 
 
@@ -172,59 +174,45 @@ include "includes/page-header.php";
 <!-- KPI CARDS -->
 <!-- ========================= -->
 
-<div class="report-summary">
+<?php
+$approvalRate =
+    $totalDocuments > 0
+        ? round(
+            ($totalApproved / $totalDocuments) * 100,
+            1
+        )
+        : 0;
+?>
 
-    <div class="summary-card blue">
+<div class="analytics-banner">
 
-        <i class="fa-solid fa-file-lines"></i>
+    <div class="analytics-banner-content">
 
-        <div>
+        <h2>System Overview</h2>
 
-            <h2><?= $totalDocuments ?></h2>
+        <p>
+            Monitor document activity,
+            approval performance,
+            sharing trends and
+            departmental productivity.
+        </p>
 
-            <p>Total Documents</p>
+        <div class="analytics-meta">
 
-        </div>
+            <div>
+                <strong><?= $approvalRate ?>%</strong>
+                <span>Approval Rate</span>
+            </div>
 
-    </div>
+            <div>
+                <strong><?= $totalDocuments ?></strong>
+                <span>Documents</span>
+            </div>
 
-    <div class="summary-card green">
-
-        <i class="fa-solid fa-circle-check"></i>
-
-        <div>
-
-            <h2><?= $totalApproved ?></h2>
-
-            <p>Approved</p>
-
-        </div>
-
-    </div>
-
-    <div class="summary-card orange">
-
-        <i class="fa-solid fa-clock"></i>
-
-        <div>
-
-            <h2><?= $totalPending ?></h2>
-
-            <p>Pending</p>
-
-        </div>
-
-    </div>
-
-    <div class="summary-card red">
-
-        <i class="fa-solid fa-share-nodes"></i>
-
-        <div>
-
-            <h2><?= $totalShared ?></h2>
-
-            <p>Shared Files</p>
+            <div>
+                <strong><?= $totalShared ?></strong>
+                <span>Shared Files</span>
+            </div>
 
         </div>
 
@@ -232,6 +220,41 @@ include "includes/page-header.php";
 
 </div>
 
+<div class="report-summary">
+
+    <div class="summary-card blue">
+        <i class="fa-solid fa-file-lines"></i>
+        <div>
+            <h2><?= $totalDocuments ?></h2>
+            <p>Total Documents</p>
+        </div>
+    </div>
+
+    <div class="summary-card green">
+        <i class="fa-solid fa-circle-check"></i>
+        <div>
+            <h2><?= $totalApproved ?></h2>
+            <p>Approved Documents</p>
+        </div>
+    </div>
+
+    <div class="summary-card orange">
+        <i class="fa-solid fa-clock"></i>
+        <div>
+            <h2><?= $totalPending ?></h2>
+            <p>Pending Review</p>
+        </div>
+    </div>
+
+    <div class="summary-card red">
+        <i class="fa-solid fa-share-nodes"></i>
+        <div>
+            <h2><?= $totalShared ?></h2>
+            <p>Shared Documents</p>
+        </div>
+    </div>
+
+</div>
 
 
 <!-- ========================= -->
@@ -292,6 +315,10 @@ include "includes/page-header.php";
 
         <h3>Monthly Uploads</h3>
 
+<p class="chart-description">
+    Upload activity trend across the organization.
+</p>
+
         <canvas id="uploadsChart"></canvas>
 
     </div>
@@ -299,6 +326,10 @@ include "includes/page-header.php";
     <div class="chart-card">
 
         <h3>Approval Status</h3>
+
+<p class="chart-description">
+    Distribution of document approval outcomes.
+</p>
 
         <canvas id="approvalChart"></canvas>
 
@@ -314,6 +345,10 @@ include "includes/page-header.php";
 
         <h3>Department Performance</h3>
 
+<p class="chart-description">
+    Documents processed by department.
+</p>
+
         <canvas id="departmentPerformance"></canvas>
 
     </div>
@@ -321,6 +356,10 @@ include "includes/page-header.php";
     <div class="chart-card">
 
         <h3>Document Types</h3>
+
+<p class="chart-description">
+    Breakdown of uploaded file formats.
+</p>
 
         <canvas id="documentTypes"></canvas>
 

@@ -1,11 +1,49 @@
+# ======================================================================
+# Communication System - Apache rules
+# ======================================================================
 
+# No directory listings anywhere (e.g. /uploads/documents/).
+Options -Indexes
+
+# ----------------------------------------------------------------------
+# Block files that must never be downloaded
+# ----------------------------------------------------------------------
+
+# Database dumps, archives, logs, backups, dependency manifests.
+<FilesMatch "(?i)\.(sql|zip|rar|7z|tar|gz|log|bak|old|orig|swp|ini|env)$">
+    Require all denied
+</FilesMatch>
+
+<FilesMatch "^(composer\.json|composer\.lock|debug_upload\.txt|\.gitignore|UPGRADE-NOTES\.md)$">
+    Require all denied
+</FilesMatch>
+
+# Leftover test / diagnostic scripts and retired files.
+# (Delete these files when convenient - see UPGRADE-NOTES.md.)
+<FilesMatch "^(test|test-signing|appcheck|configcheck|dbportcheck|healthcheck|onlyoffice-test|editor-test|editor-file-test|generate-signed-copy\.backup)\.php$">
+    Require all denied
+</FilesMatch>
+
+# Word files accidentally left in the project root.
+<FilesMatch "^(1790585075_6aba28f33a58d_Signature|1790945862_6abfaa461782d_Sign)\.docx$">
+    Require all denied
+</FilesMatch>
+
+# ----------------------------------------------------------------------
+# Security headers
+# ----------------------------------------------------------------------
 <IfModule mod_headers.c>
 
-    # ONLYOFFICE Docs Cloud origin
-    SetEnvIf Origin "^https://3945754a\.docs\.onlyoffice\.com$" ALLOW_CORS_ORIGIN=$0
+    Header always set X-Content-Type-Options "nosniff"
+    Header always set Referrer-Policy "strict-origin-when-cross-origin"
+
+    # ONLYOFFICE Docs origin (Docker on this laptop)
+    # (update together with ONLYOFFICE_DOCS_URL in includes/secrets.php)
+    SetEnvIf Origin "^http://192\.168\.10\.204:8080$" ALLOW_CORS_ORIGIN=$0
 
     # Communication System tunnel origin
-SetEnvIf Origin "^https://html-forests-dow-racing\.trycloudflare\.com$" ALLOW_CORS_ORIGIN=$0
+    # (update together with ONLYOFFICE_PUBLIC_APP_URL in includes/secrets.php)
+    SetEnvIf Origin "^https://aspects-similarly-burn-asked\.trycloudflare\.com$" ALLOW_CORS_ORIGIN=$0
 
     # CORS response headers
     Header always set Access-Control-Allow-Origin "%{ALLOW_CORS_ORIGIN}e" env=ALLOW_CORS_ORIGIN
@@ -15,4 +53,3 @@ SetEnvIf Origin "^https://html-forests-dow-racing\.trycloudflare\.com$" ALLOW_CO
     Header always merge Vary Origin
 
 </IfModule>
-

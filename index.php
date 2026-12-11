@@ -16,35 +16,66 @@ if (Auth::isAuthenticated()) {
 $error_message = '';
 $success_message = '';
 
-// Handle login form submission
-if ($_SERVER['REQUEST_METHOD'] === 'POST') {
-    $username = isset($_POST['username']) ? trim($_POST['username']) : '';
-    $password = isset($_POST['password']) ? $_POST['password'] : '';
-    
-    if (!empty($username) && !empty($password)) {
-        $result = Auth::login($username, $password);
-        
-        if ($result['success']) {
+if (isset($_GET['timeout']) && $_SERVER['REQUEST_METHOD'] !== 'POST') {
+    $success_message = 'You were signed out after a period of inactivity. Sign in with your password to continue.';
+}
 
+// "Use a different account" while waiting for the code.
+if (isset($_GET['cancel'])) {
+    unset($_SESSION['two_factor_pending']);
+    header('Location: index.php');
+    exit();
+}
 
-    if($result['must_change_password']){
-
-        header("Location: change-password.php");
+$afterLogin = static function (array $result): void {
+    if (!empty($result['must_change_password'])) {
+        header('Location: change-password.php');
         exit();
-
     }
 
+    if (!empty($result['must_setup_two_factor'])) {
+        header('Location: two-factor.php');
+        exit();
+    }
 
-    $success_message = "Login successful! Redirecting...";
-    header('Refresh: 2; url=dashboard.php');
+    header('Location: dashboard.php');
+    exit();
+};
 
-} else {
-            $error_message = $result['message'];
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    if (($_POST['step'] ?? '') === 'two_factor') {
+        // Second step: the authenticator code.
+        $result = Auth::verifyTwoFactor(
+            (string) ($_POST['code'] ?? ''),
+            !empty($_POST['remember_device'])
+        );
+
+        if ($result['success']) {
+            $afterLogin($result);
         }
+
+        $error_message = $result['message'];
     } else {
-        $error_message = "Please enter both username and password";
+        $username = isset($_POST['username']) ? trim($_POST['username']) : '';
+        $password = isset($_POST['password']) ? $_POST['password'] : '';
+
+        if (!empty($username) && !empty($password)) {
+            $result = Auth::login($username, $password);
+
+            if ($result['success'] && empty($result['two_factor_required'])) {
+                $afterLogin($result);
+            }
+
+            if (!$result['success']) {
+                $error_message = $result['message'];
+            }
+        } else {
+            $error_message = "Please enter both username and password";
+        }
     }
 }
+
+$askForCode = Auth::twoFactorPending();
 ?>
 
 <!DOCTYPE html>
@@ -55,7 +86,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
 
-    <title>Communication System | Login</title>
+    <title>NexusFlow System | Login</title>
 
     <!-- CSS -->
     <link rel="stylesheet" href="assets/css/style.css">
@@ -122,11 +153,50 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
         <div class="login-box">
 
-            <div class="logo">
-                <i class="fa-solid fa-comments"></i>
-                <h1>Communication</h1>
-                <p>Document & Department Communication System</p>
-            </div>
+            <div class="login-brand">
+
+    <i class="fa-solid fa-comments"></i>
+
+    <h1>NexusFlow System</h1>
+
+    <p>
+        Document & Department Communication Platform
+    </p>
+
+    <div class="login-features">
+
+        <div>
+            <i class="fa-solid fa-folder"></i>
+            Document Management
+        </div>
+
+        <div>
+            <i class="fa-solid fa-check"></i>
+            Approval Workflows
+        </div>
+
+        <div>
+            <i class="fa-solid fa-share-nodes"></i>
+            Secure Collaboration
+        </div>
+
+        <div>
+            <i class="fa-solid fa-chart-line"></i>
+            Reporting & Analytics
+        </div>
+
+    </div>
+
+</div>
+
+<div class="login-form">
+
+    <h2>Welcome Back</h2>
+
+    <p class="subtitle">
+        Sign in to continue.
+    </p>
+
 
             <!-- Error Message -->
             <?php if (!empty($error_message)): ?>
@@ -141,6 +211,74 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     <i class="fas fa-check-circle"></i> <?php echo htmlspecialchars($success_message); ?>
                 </div>
             <?php endif; ?>
+
+            <?php if ($askForCode): ?>
+
+            <!-- Two-step verification -->
+            <form method="POST" action="index.php" id="twoFactorForm" autocomplete="off">
+                <input type="hidden" name="step" value="two_factor">
+
+                <div class="two-factor-intro">
+                    <i class="fa-solid fa-shield-halved"></i>
+                    <div>
+                        <strong>Two-step verification</strong>
+                        <p>Open your authenticator app and enter the 6-digit code for <em>Communication System</em>.</p>
+                    </div>
+                </div>
+
+                <div class="input-group">
+                    <label for="code">Verification code</label>
+                    <div class="input-field">
+                        <i class="fa fa-key"></i>
+                        <input
+                            type="text"
+                            id="code"
+                            name="code"
+                            inputmode="numeric"
+                            autocomplete="one-time-code"
+                            maxlength="9"
+                            placeholder="123456"
+                            required
+                            autofocus>
+                    </div>
+                    <small class="two-factor-help">No phone? Enter one of your recovery codes (XXXX-XXXX) instead.</small>
+                </div>
+
+                <?php $rememberDays = TrustedDevices::days(); ?>
+                <?php if ($rememberDays > 0): ?>
+                <label class="two-factor-remember">
+                    <input type="checkbox" name="remember_device" value="1">
+                    <span>
+                        Don't ask for a code on this computer for <?= (int) $rememberDays ?> days
+                        <small>
+                            <?= TrustedDevices::scope() === 'computer' ? 'Applies to every browser on this computer.' : 'Applies to this browser.' ?>
+                            Only tick this on your own computer, not a shared one.
+                        </small>
+                    </span>
+                </label>
+                <?php endif; ?>
+
+                <button type="submit" class="login-btn">
+                    <i class="fa-solid fa-check"></i>
+                    <span>Verify</span>
+                </button>
+
+                <p class="two-factor-cancel"><a href="index.php?cancel=1">Use a different account</a></p>
+            </form>
+
+            <style>
+                .two-factor-intro{display:flex;gap:12px;align-items:flex-start;margin-bottom:18px;padding:12px 14px;border-radius:8px;background:rgba(37,99,235,.08)}
+                .two-factor-intro i{font-size:24px;color:#2563eb;margin-top:2px}
+                .two-factor-intro p{margin:4px 0 0;font-size:13px;opacity:.85}
+                .two-factor-help{display:block;margin-top:6px;font-size:12px;opacity:.75}
+                .two-factor-cancel{text-align:center;margin-top:14px;font-size:13px}
+                #code{letter-spacing:4px;font-size:18px}
+                .two-factor-remember{display:flex;gap:10px;align-items:flex-start;margin:4px 0 16px;font-size:13px;cursor:pointer}
+                .two-factor-remember input{margin-top:3px;width:16px;height:16px}
+                .two-factor-remember small{display:block;opacity:.7;font-size:12px;margin-top:2px}
+            </style>
+
+            <?php else: ?>
 
             <!-- Login Form -->
             <form method="POST" action="<?php echo htmlspecialchars($_SERVER['PHP_SELF']); ?>" id="loginForm">
@@ -178,12 +316,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     </div>
                 </div>
 
-                <button type="submit">
-                    <i class="fa-solid fa-right-to-bracket"></i>
-                    Login
-                </button>
+                <button type="submit" class="login-btn">
+
+    <i class="fa-solid fa-right-to-bracket"></i>
+
+    <span>Sign In</span>
+
+</button>
 
             </form>
+
+            <?php endif; ?>
 
           
 
@@ -192,7 +335,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         const togglePassword = document.getElementById('togglePassword');
         const passwordField = document.getElementById('password');
 
-        togglePassword.addEventListener('click', function() {
+        if (togglePassword && passwordField) togglePassword.addEventListener('click', function() {
             const type = passwordField.getAttribute('type') === 'password' ? 'text' : 'password';
             passwordField.setAttribute('type', type);
             this.classList.toggle('fa-eye');
@@ -200,7 +343,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         });
 
         // Form validation
-        document.getElementById('loginForm').addEventListener('submit', function(e) {
+        const loginForm = document.getElementById('loginForm');
+
+        if (loginForm) loginForm.addEventListener('submit', function(e) {
             const username = document.getElementById('username').value.trim();
             const password = document.getElementById('password').value;
 

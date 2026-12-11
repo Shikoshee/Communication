@@ -2,12 +2,22 @@ Array
 (
     [POST] => Array
         (
-            [conversation_id] => 2
-            [message] => hae
+            [conversation_id] => 8
+            [message] => 
         )
 
     [FILES] => Array
         (
+            [document] => Array
+                (
+                    [name] => Edit.docx
+                    [full_path] => Edit.docx
+                    [type] => application/vnd.openxmlformats-officedocument.wordprocessingml.document
+                    [tmp_name] => C:\xampp\tmp\php50A1.tmp
+                    [error] => 0
+                    [size] => 49039
+                )
+
         )
 
 )
